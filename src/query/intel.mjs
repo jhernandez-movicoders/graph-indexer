@@ -7,15 +7,18 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { Store } from '../store/db.mjs';
 import { Indexer } from '../index/indexer.mjs';
 import { SearchEngine } from '../search/search.mjs';
 import { computeCentrality, loadGraph } from '../index/graph.mjs';
 import { confidenceLabel } from '../index/resolver.mjs';
-import { dataDir } from '../util/paths.mjs';
+import { dataDir, withinRoot, isRevision, DATA_DIR_NAME } from '../util/paths.mjs';
 import { isConstructor } from '../parse/languages.mjs';
-import { sigArity } from '../parse/arity.mjs';
+import { sigArity, sigParamTypes, simpleParamType } from '../parse/arity.mjs';
+import { escapeRegExp } from '../util/regex.mjs';
+import { gitSync, diffHeaderPath } from '../util/git.mjs';
+
+const MAX_READ_BYTES = 16_000_000;
 
 const TYPE_KINDS = new Set(['class', 'interface', 'struct', 'enum', 'trait', 'type', 'object', 'module', 'impl']);
 const CALLABLE = new Set(['function', 'method', 'constructor', 'macro']);
@@ -26,6 +29,7 @@ const EXAMPLE_PATH = /(^|\/)(docs?_src|docs?|examples?|samples?|demos?|tutorials
 export class CodeIntel {
     constructor({ root, dbPath = null, log = () => {}, watch = false }) {
         this.root = path.resolve(root);
+        this.ownDb = dbPath == null;
         this.dbPath = dbPath ?? path.join(dataDir(this.root), 'index.db');
         this.log = log;
         this.watchEnabled = watch;
@@ -48,6 +52,14 @@ export class CodeIntel {
      * MCP server so the first tool call never times out on a large repository.
      */
     async open({ onProgress = null, background = false } = {}) {
+        // an index the repository ships (a crafted index.db, its -wal) is never opened: it was not
+        // built here and would be answered from as if it had been
+        if (this.ownDb) {
+            // in any letter case: on macOS and Windows a committed .GRAPH-INDEXER/ is the same directory
+            const r = gitSync(this.root, ['ls-files', '-z', '--', `:(icase)${DATA_DIR_NAME}`], { env: { GIT_LITERAL_PATHSPECS: '0', GIT_GLOB_PATHSPECS: '0', GIT_NOGLOB_PATHSPECS: '0' } });
+            const tracked = r.status === 0 ? r.stdout.split('\0').filter(Boolean) : [];
+            if (tracked.length) throw new Error(`${DATA_DIR_NAME}/ is committed to this repository (${tracked.length} file${tracked.length === 1 ? '' : 's'}); graph-indexer does not use an index it did not build. Remove it from the repository (git rm -r --cached ${DATA_DIR_NAME}) and run again.`);
+        }
         this.store = new Store(this.dbPath);
         this.ix = new Indexer({ root: this.root, store: this.store, log: this.log });
         this.ix.load();
@@ -56,10 +68,14 @@ export class CodeIntel {
         this.initialDone = false;
         this.progress = null;
         const p = this.ix.sync({ onProgress: (done, total) => { this.progress = { done, total }; onProgress?.(done, total); } })
-            .then((res) => { this.lastSyncStats = res; this.lastSweep = Date.now(); this.initialDone = true; this.progress = null; return res; })
+            .then((res) => { this.lastSyncStats = res; this.lastSweep = Date.now(); this.initialDone = true; this.progress = null; return res; },
+                // a failed first build (the store busy, the disk full) is not the end: the next answer sweeps again
+                (e) => { this.initialDone = true; this.lastSweep = 0; this.progress = null; throw e; })
             .finally(() => { if (this.indexing === p) this.indexing = null; });
         this.indexing = p;
         this.ready = p;
+        // in the background nothing awaits it but the calls: they go on (and retry the build), each not failing on the first one
+        if (background) { p.catch((e) => this.log(`initial indexing failed (retried at the next call): ${e.message}`)); this.ready = p.catch(() => null); }
         if (!background) await p;
         return background ? null : p;
     }
@@ -92,26 +108,35 @@ export class CodeIntel {
      */
     async ensureFresh() {
         if (!this.initialDone) return null; // initial build in progress: answer from the partial index
-        if (this.indexing) await this.indexing;
+        // an update another call started is waited for, and so is the one a third call starts
+        // meanwhile: an answer is never given from under an update in flight
+        while (this.indexing) { try { await this.indexing; } catch { /* reported to the call that started it */ } }
         const now = Date.now();
         const sweepDue = now - this.lastSweep > (this.watcherHealthy ? 30_000 : this.sweepIntervalMs);
         let res = null;
         if (sweepDue) {
+            const kept = [...this.dirty];
             this.dirty.clear();
-            this.indexing = this.ix.sync();
-            try { res = await this.indexing; } finally { this.indexing = null; }
-            this.lastSweep = Date.now();
+            const p = this.indexing = this.ix.sync();
+            try { res = await p; this.lastSweep = Date.now(); }
+            catch (e) { for (const d of kept) this.dirty.add(d); throw e; } // the sweep is due again at the next call
+            finally { if (this.indexing === p) this.indexing = null; }
         } else if (this.dirty.size) {
             const paths = [...this.dirty];
             this.dirty.clear();
-            this.indexing = this.ix.syncPaths(paths);
-            try { res = await this.indexing; } finally { this.indexing = null; }
+            const p = this.indexing = this.ix.syncPaths(paths);
+            try { res = await p; }
+            catch (e) { for (const d of paths) this.dirty.add(d); throw e; } // an update that failed has not looked at them
+            finally { if (this.indexing === p) this.indexing = null; }
+        } else if (this.ix.reloadIfForeign()) {
+            // another process (the edit hook's own index) wrote the store: nothing to parse here,
+            // but what is held in memory was read again
+            this._centrality = null;
         }
         if (res && (res.changed || res.added || res.removed)) this.lastSyncStats = { ...res, at: Date.now() };
         return res;
     }
 
-    /** Re-validate specific files right before rendering them (cheap stat). */
     async revalidate(paths) {
         const stale = this.ix.staleAmong(paths);
         if (stale.length) await this.ix.syncPaths(stale);
@@ -128,9 +153,12 @@ export class CodeIntel {
 
     // ── source access ────────────────────────────────────────────────────────────
     fileLines(rel) {
+        if (!withinRoot(this.root, rel)) return null;
         const abs = path.join(this.root, rel);
         let st;
         try { st = fs.statSync(abs); } catch { return null; }
+        // a FIFO or a device would block the read forever (a tar can carry one), a huge file fill memory
+        if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
         const key = rel;
         const c = this.fileCache.get(key);
         if (c && c.mtime === st.mtimeMs && c.size === st.size) return c.lines;
@@ -162,7 +190,7 @@ export class CodeIntel {
                 ORDER BY (s.end_line - s.start_line) ASC LIMIT 1`, file.replace(/^\.\//, ''), Number(line), Number(line));
             return { matches: rows.map(r => this.sym(r.id)), how: 'location' };
         }
-        m = /^(.+?\.[A-Za-z0-9]+)[:#](.+)$/.exec(t);
+        m = /^([^:#]+?\.[A-Za-z0-9]+)[:#](.+)$/.exec(t);
         if (m) {
             const [, file, q] = m;
             const rows = this.store.all(`SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ? AND (s.qname = ? OR s.name = ? OR s.qname LIKE ?) ORDER BY s.qname = ? DESC, s.start_line LIMIT ?`,
@@ -171,9 +199,18 @@ export class CodeIntel {
         }
         const norm = t.replace(/::|#|->/g, '.');
         if (norm.includes('.')) {
-            const name = norm.split('.').pop();
-            const rows = this.store.all(`SELECT id, qname FROM symbols WHERE name = ?`, name).filter(r => r.qname === norm || r.qname.endsWith('.' + norm));
-            if (rows.length) return { matches: this.#rank(rows.map(r => r.id)).slice(0, limit).map(id => this.sym(id)), how: 'qualified' };
+            const qual = norm.split('.'), name = qual.pop();
+            const rows = this.store.all(`SELECT s.id, s.qname, f.path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ?`, name);
+            const exact = rows.filter(r => r.qname === norm || r.qname.endsWith('.' + norm));
+            if (exact.length) return { matches: this.#rank(exact.map(r => r.id)).slice(0, limit).map(id => this.sym(id)), how: 'qualified' };
+            // `module.func`, `pkg.mod.func`, `ns::Type::method`, `Foo.prototype.bar`: the owner named
+            // last before the name is one of the definition's enclosing names, its file or a directory
+            const owner = qual[qual.length - 1];
+            const inModule = rows.filter(r => r.qname.split('.').slice(0, -1).includes(owner) || r.path.replace(/\.[^./]+$/, '').split('/').includes(owner));
+            if (inModule.length) return { matches: this.#rank(inModule.map(r => r.id)).slice(0, limit).map(id => this.sym(id)), how: 'module' };
+            // the qualifier names nothing that declares `name`: answering with another owner's
+            // `name` would present the wrong definition's uses as the asked one's
+            if (rows.length) return { matches: [], how: 'qualifier-unknown', sameName: this.#rank(rows.map(r => r.id)).slice(0, limit).map(id => this.sym(id)) };
         }
         let rows = this.store.all('SELECT id FROM symbols WHERE name = ?', norm.split('.').pop());
         if (!rows.length) rows = this.store.all('SELECT id FROM symbols WHERE name_lc = ?', norm.split('.').pop().toLowerCase());
@@ -194,6 +231,32 @@ export class CodeIntel {
                 + (TYPE_KINDS.has(m?.kind) || CALLABLE.has(m?.kind) ? 0.3 : 0) + Math.log1p(m?.nrefs ?? 0) * 0.1;
         };
         return [...ids].sort((a, b) => score(b) - score(a) || a - b);
+    }
+
+    /**
+     * Where `word` occurs in code the parser could not read (an ERROR region, give or take a
+     * line): a declaration or a use of it there may be missing from the index or bound wrongly.
+     * The first such line per file.
+     * @returns {{ path: string, line: number }[]}
+     */
+    filesWithParseErrors(word, { lang = null, max = 50 } = {}) {
+        if (!word || !/^[\w$]+$/.test(word)) return [];
+        const re = new RegExp(`(?<![\\w$])${escapeRegExp(word)}(?![\\w$])`);
+        const rows = this.store.all(`SELECT path, parse_error_lines FROM files WHERE parse_errors > 0${lang ? ' AND lang = ?' : ''} ORDER BY is_test, path LIMIT 5000`, ...(lang ? [lang] : []));
+        const out = [];
+        for (const r of rows) {
+            let regions;
+            try { regions = JSON.parse(r.parse_error_lines ?? '[]'); } catch { regions = []; }
+            const lines = regions.length ? this.fileLines(r.path) : null;
+            if (!lines) continue;
+            hit: for (const [a, b] of regions) {
+                for (let ln = Math.max(1, a - 1); ln <= Math.min(lines.length, b + 1); ln++) {
+                    if (re.test(lines[ln - 1])) { out.push({ path: r.path, line: ln }); break hit; }
+                }
+            }
+            if (out.length >= max) break;
+        }
+        return out;
     }
 
     members(id) {
@@ -233,12 +296,14 @@ export class CodeIntel {
 
     /**
      * The subtypes of a member's type, transitively, split into those that inherit the member — they
-     * run it as their own, so a change to it reaches them — and those that redeclare it (their own
-     * version runs; their subtypes are not followed).
-     * @returns {{ inherit: object[], override: object[] }} index rows of the subtypes
+     * run it as their own, so a change to it reaches them — those that extend it (they redeclare it,
+     * but their version uses this one: `TRANSFORMS = {**Base.TRANSFORMS, …}`, `super().m()`; a change
+     * still reaches them, and their subtypes that inherit their version), and those that override it
+     * (their own version runs without this one).
+     * @returns {{ inherit: object[], extend: object[], override: object[] }} index rows of the subtypes
      */
     inheritance(id, { max = 30 } = {}) {
-        const out = { inherit: [], override: [] };
+        const out = { inherit: [], extend: [], override: [] };
         const sym = this.sym(id);
         if (!sym) return out;
         const type = this.ix.resolver.enclosingType(sym.id);
@@ -261,20 +326,30 @@ export class CodeIntel {
             frontier = next;
         }
         const declares = new Map();
-        const declared = (tid) => { if (!declares.has(tid)) declares.set(tid, this.#membersNamed(tid, sym.name).length > 0); return declares.get(tid); };
+        const declared = (tid) => { if (!declares.has(tid)) declares.set(tid, this.#membersNamed(tid, sym.name)); return declares.get(tid).length > 0; };
+        // a redeclaration that reads the member of a type after it in the resolution order uses that version
+        const usesNext = (tid, rest) => {
+            const later = new Set(rest.flatMap(t => declared(t) ? declares.get(t) : []));
+            return declares.get(tid).some(id => this.store.all('SELECT dst_id FROM refs WHERE src_id = ? AND dst_id IS NOT NULL', id).some(r => later.has(r.dst_id)));
+        };
         for (const sid of subs) {
             const order = this.ix.resolver.mro(sid);
             if (!order.includes(type.id)) continue;
-            const owner = order.find(declared);
+            const declarers = order.filter(declared);
+            const owner = declarers[0];
+            // follow the redeclarations that use the next version down to this one
+            let k = 0;
+            while (declarers[k] !== type.id && k + 1 < declarers.length && usesNext(declarers[k], order.slice(order.indexOf(declarers[k]) + 1))) k++;
             let bucket = null;
             if (owner === type.id) bucket = out.inherit;
+            else if (declarers[k] === type.id) bucket = out.extend;
             // its own version, where it would otherwise run this one
-            else if (owner === sid && order.slice(1).find(declared) === type.id) bucket = out.override;
+            else if (owner === sid && declarers[1] === type.id) bucket = out.override;
             if (!bucket) continue;
             const st = this.sym(sid);
             if (!st) continue;
             bucket.push(st);
-            if (out.inherit.length + out.override.length >= max) return out;
+            if (out.inherit.length + out.extend.length + out.override.length >= max) return out;
         }
         return out;
     }
@@ -283,9 +358,21 @@ export class CodeIntel {
     /** Where overloads are methods of their own, an override has the parameters of what it overrides. */
     #sameArity(sym, otherId) {
         if (!this.ix.resolver.specs[sym.lang]?.distinctOverloads) return true;
-        const o = this.store.get('SELECT name, sig FROM symbols WHERE id = ?', otherId);
+        const o = this.store.get('SELECT name, sig, kind FROM symbols WHERE id = ?', otherId);
+        if (o && o.kind !== sym.kind) return false; // a field called like a method is not an override of it (`valueComparator`)
         const a = sigArity(sym.sig, sym.name), b = o ? sigArity(o.sig, o.name) : null;
-        return !a || !b || (a.min === b.min && a.max === b.max);
+        if (a && b && (a.min !== b.min || a.max !== b.max)) return false;
+        // … and, a type parameter aside (`K` may be any type), the same parameter types:
+        // `putAll(Map)` does not override `putAll(MultiValuedMap)`
+        const pa = sigParamTypes(sym.sig, sym.name), pb = o ? sigParamTypes(o.sig, o.name) : null;
+        if (pa && pb && pa.length === pb.length) {
+            const typeVar = (t) => !t || /^[A-Z]\w?(\[\])*$/.test(t);
+            for (let i = 0; i < pa.length; i++) {
+                const x = simpleParamType(pa[i].replace(/\.\.\.$/, '[]')), y = simpleParamType(pb[i].replace(/\.\.\.$/, '[]'));
+                if (x !== y && !typeVar(x) && !typeVar(y)) return false;
+            }
+        }
+        return true;
     }
 
     #membersNamed(typeId, name) {
@@ -306,8 +393,46 @@ export class CodeIntel {
     overloads(sym) {
         // where each overload is a method of its own (Java, C#, Kotlin…), calls are bound to the one they reach
         if (this.ix.resolver.specs[sym.lang]?.distinctOverloads) return [];
-        return this.store.all('SELECT id FROM symbols WHERE file_id = ? AND qname = ? AND kind = ? AND (parent_id IS ? OR parent_id = ?) AND is_static = ?',
-            sym.file_id, sym.qname, sym.kind, sym.parent_id, sym.parent_id, sym.is_static ? 1 : 0).map(r => r.id);
+        // methods of one name from impls of different traits or types (Rust `Debug::fmt` / `Display::fmt`,
+        // `impl AsyncWrite for Cursor<Vec<u8>>` / `… for Cursor<&mut [u8]>`) are not redeclarations
+        return this.store.all('SELECT id FROM symbols WHERE file_id = ? AND qname = ? AND kind = ? AND (parent_id IS ? OR parent_id = ?) AND is_static = ? AND (kind != \'method\' OR (bases IS ? AND (? != \'rust\' OR decorators IS ?)))',
+            sym.file_id, sym.qname, sym.kind, sym.parent_id, sym.parent_id, sym.is_static ? 1 : 0, sym.bases ?? null, sym.lang, sym.decorators ?? null).map(r => r.id);
+    }
+
+    /**
+     * A Rust trait method's implementations (`fn m` in each `impl Trait for X`): calls of them are
+     * calls of the trait's method, as rust-analyzer counts them, so they are its references.
+     */
+    #traitImpls(sym) {
+        if (sym.lang !== 'rust' || sym.kind !== 'method' || sym.parent_id == null) return [];
+        const trait = this.sym(sym.parent_id);
+        if (trait?.kind !== 'trait') return [];
+        const r = this.ix.resolver;
+        return this.store.all("SELECT s.id, s.file_id FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? AND s.kind = 'method' AND f.lang = 'rust' AND s.bases LIKE ?", sym.name, `%"${trait.name}"%`)
+            .filter(m => m.id !== sym.id && r.resolveTypeName(trait.name, m.file_id)?.id === trait.id).map(m => m.id);
+    }
+
+    /**
+     * The Rust methods that are one name with `sym` through a trait: for a trait's method, its `fn` in each
+     * `impl Trait for X`; for such an `fn`, the trait's method (and so its other impls). A rename changes them together.
+     */
+    traitFamily(sym) {
+        if (sym.lang !== 'rust' || sym.kind !== 'method') return [];
+        const ids = new Set(this.#traitImpls(sym));
+        let bases = [];
+        try { bases = JSON.parse(sym.bases ?? '[]'); } catch { /* no trait */ }
+        for (const b of Array.isArray(bases) ? bases : []) {
+            const name = String(b), lt = name.indexOf('<');
+            const trait = this.ix.resolver.resolveTypeName((lt < 0 ? name : name.slice(0, lt)).split('::').pop(), sym.file_id);
+            if (trait?.id == null || this.sym(trait.id)?.kind !== 'trait') continue;
+            for (const m of this.store.all("SELECT id FROM symbols WHERE parent_id = ? AND name = ? AND kind = 'method'", trait.id, sym.name)) {
+                ids.add(m.id);
+                const ms = this.sym(m.id);
+                if (ms) for (const id of this.#traitImpls(ms)) ids.add(id);
+            }
+        }
+        ids.delete(sym.id);
+        return [...ids].map(id => this.sym(id)).filter(Boolean);
     }
 
     /** Is `memberId` one of the members `sym` overrides (declared in a supertype)? */
@@ -367,7 +492,7 @@ export class CodeIntel {
             const ids = [...family];
             for (const { path: p } of this.store.all(`SELECT DISTINCT f.path FROM refs r JOIN files f ON f.id = r.file_id WHERE r.dst_id IN (${ids.map(() => '?').join(',')})`, ...ids)) files.add(p);
         } else files.add(sym.path);
-        const name = sym.name.replace(/[$]/g, '\\$');
+        const name = escapeRegExp(sym.name);
         const lit = new RegExp(`(['"\`])(?:[\\w.]*\\.)?${name}\\1`);
         const title = /^\s*(?:describe|it|test|context|suite)(?:\.\w+)?\s*\(/;
         const out = [];
@@ -389,7 +514,7 @@ export class CodeIntel {
     references(id, { kinds = null, includeTests = true, minConf = 0, family = true } = {}) {
         const sym = this.sym(id);
         if (!sym) return null;
-        const ids = [...new Set([id, ...this.overloads(sym)])];
+        const ids = [...new Set([id, ...this.overloads(sym), ...this.#traitImpls(sym)])];
         const via = new Map();
         if (family && !sym.is_static && (sym.kind === 'method' || sym.kind === 'property' || sym.kind === 'field')) {
             for (const s of this.#supertypeMembers(sym)) if (!ids.includes(s.id)) { ids.push(s.id); via.set(s.id, s.via); }
@@ -451,7 +576,7 @@ export class CodeIntel {
             return { total: rows.length, plausible, typeNames: [] };
         }
         const names = [...typeNames];
-        const wordRe = new RegExp(`\\b(${names.map(n => n.replace(/[$]/g, '\\$')).join('|')})\\b`);
+        const wordRe = new RegExp(`\\b(${names.map(n => escapeRegExp(n)).join('|')})\\b`);
         const lower = names.map(n => n.toLowerCase());
         const mentions = new Map();
         const plausible = rows.filter(r => {
@@ -575,20 +700,21 @@ export class CodeIntel {
     // ── impact ───────────────────────────────────────────────────────────────────
     /** Symbols overlapping the working-tree diff (git), as impact seeds. */
     diffSeeds(base = 'HEAD') {
-        const r = spawnSync('git', ['diff', '-U0', '--no-color', base, '--'], { cwd: this.root, encoding: 'utf8', maxBuffer: 1 << 28 });
+        if (!isRevision(base)) return { error: `Not a git revision: ${base}`, seeds: [], files: [] };
+        const r = gitSync(this.root, ['diff', '--relative', '-U0', '--no-color', base, '--'], { maxBuffer: 1 << 28 });
         if (r.status !== 0) return { error: (r.stderr || 'git diff failed').trim(), seeds: [], files: [] };
         const changes = new Map();
         let file = null;
         for (const line of r.stdout.split('\n')) {
-            if (line.startsWith('+++ ')) { file = line.slice(4).replace(/^b\//, ''); if (file === '/dev/null') file = null; continue; }
+            if (line.startsWith('+++ ')) { file = diffHeaderPath(line); continue; }
             const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
             if (h && file) {
                 const start = Number(h[1]), len = h[2] === undefined ? 1 : Number(h[2]);
                 (changes.get(file) ?? changes.set(file, []).get(file)).push([start, Math.max(start, start + len - 1)]);
             }
         }
-        const untracked = spawnSync('git', ['ls-files', '--others', '--exclude-standard'], { cwd: this.root, encoding: 'utf8' });
-        for (const f of (untracked.stdout || '').split('\n').filter(Boolean)) if (!changes.has(f)) changes.set(f, [[1, 1e9]]);
+        const untracked = gitSync(this.root, ['ls-files', '-z', '--others', '--exclude-standard']);
+        for (const f of (untracked.stdout || '').split('\0').filter(Boolean)) if (!changes.has(f)) changes.set(f, [[1, 1e9]]);
         const seeds = new Set();
         for (const [f, ranges] of changes) {
             for (const [a, b] of ranges) {
@@ -604,7 +730,7 @@ export class CodeIntel {
     /** Files that historically change together with the given files (git log, bounded). */
     coChange(files, { commits = 400, limit = 8 } = {}) {
         if (!this._cochange || this._cochangeAt < Date.now() - 600_000) {
-            const r = spawnSync('git', ['log', `-n${commits}`, '--name-only', '--pretty=format:%x00'], { cwd: this.root, encoding: 'utf8', maxBuffer: 1 << 28 });
+            const r = gitSync(this.root, ['log', `-n${commits}`, '--name-only', '--relative', '--pretty=format:%x00'], { maxBuffer: 1 << 28 });
             const counts = new Map(); const pair = new Map();
             if (r.status === 0) {
                 for (const block of r.stdout.split('\0')) {

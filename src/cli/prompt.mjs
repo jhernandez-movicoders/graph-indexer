@@ -1,165 +1,152 @@
 /**
- * `graph-indexer hook prompt` (UserPromptSubmit): before the agent's first turn, resolve the code
- * names a request mentions and put what the index knows about them into the context, so a "who
- * calls X" or "what does changing X affect" question can be answered without searching for it.
+ * `graph-indexer hook prompt` (UserPromptSubmit, opt-in): before the agent's first turn, the answers
+ * graph-indexer's own tools give for the code a request names, so a "who calls X" question starts
+ * from find_references instead of a search.
  *
- * A name counts when it is written as code (`in backticks`), qualified (`Type.member`), a type in
- * CamelCase or a snake_case function. A type and a member named in the same request are tried
- * together (`execute` of `RefreshPort` is `RefreshPort.execute`). A bare name that
- * several definitions share is left out: it would be a guess. For each name: where it is defined,
- * what implements it, its uses with the enclosing function of each, whether that list is complete,
- * and, when the request asks for paths or impact, who calls each of those functions in turn.
- * Silent when nothing resolves. Facts only, from the index.
+ * A thin layer over what the tools already do, so it never says more than they would:
+ *   names    the identifiers analyzeQuery finds in the request that are written the way code is
+ *            (CODE_SHAPE), kept the way explore keeps them (namedInQuery), plus a lone name written
+ *            in backticks or as a call; a bare name that several definitions share is left out,
+ *            since find_references would have to pick one
+ *   content  find_references on each (at most 3), and call_graph's callers too when the request
+ *            asks about paths or impact, as those tools word it: completeness, parse gaps,
+ *            unbound calls, string mentions and injection included
+ *   budget   whole answers only, with fewer lines listed where needed (the tools' own `limit` and
+ *            "… more" line); an answer that does not fit is left out and named
+ *   input    blocks the host adds to a prompt in its own tags (<system-reminder>, <task-notification>,
+ *            <agent-message>, <command-message>…: HOST_TAG) are not read, other tags are; runHook
+ *            skips sessions a program drives (programDriven in src/cli/hook.mjs)
  */
+import { analyzeQuery } from '../search/tokenize.mjs';
+import { codeSpecForPath, specForPath } from '../parse/languages.mjs';
 
-const SPAN = /`([^`\n]{2,160})`/g;
-const QUALIFIED = /\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\b/g;
-const CAMEL = /\b([A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+)\b/g;
-const SNAKE = /\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/g;
-const LOWER = /^[a-z_][\w]*$/;
-// a request for chains of calls or for the effect of a change: show one more level of callers
-const PATHS = /\b(camino|cadena|niveles?|indirect\w*|path|chain|callers? of callers|impact\w*|afect\w*|entry points?|puntos? de entrada|acaban? llamando|end up calling|reach(es)?|llega)\b/i;
-const CALLABLE = new Set(['function', 'method', 'constructor']);
-const TYPE = new Set(['class', 'interface', 'struct', 'trait', 'enum', 'type', 'object']);
 const MAX_TARGETS = 3;
-const MAX_REFS = 12;
+const MAX_PROMPT = 20_000;
+// definitions whose uses are worth listing (as the grep hook's lookup)
+const DEFINITIONS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'struct', 'trait', 'enum', 'type', 'object', 'field', 'property', 'constant', 'variable']);
+const CALLABLE = new Set(['function', 'method', 'constructor']);
+// lines listed per answer, tried in turn until the answer fits
+const LIMITS = [40, 12, 4];
+// the opening tag of a block Claude Code adds to a prompt: reminders, background task and agent
+// messages, a slash command's name and arguments, the output of a `!` command. Only these: a tag
+// the user writes (<my-component>, a placeholder such as <repo-root>) is part of the request
+const HOST_TAG = /<(system-reminder|task-notification|agent-message|teammate-message|user-prompt-submit-hook|(?:local-)?command-[a-z]+(?:-[a-z]+)*|bash-(?:input|stdout|stderr))(?:\s[^<>]*)?>/g;
+const CODE_SPAN = /`([^`\s]{3,120})`/g;
+// a name written the way code is: words run together (getUserById, DbStore, HTTPServer), joined by
+// underscores (report_status, MAX_USERS) or qualified (DbStore.save, Type::m). A lone capitalized
+// word or acronym (a product, a person, PNG, CLI) is prose as often as code, even when some class
+// in the repository carries it: it counts only written as code, in backticks or as a call
+const CODE_SHAPE = /[a-z][A-Z]|\d[A-Z][a-z]|[A-Z]{2}[a-z]{2}|[A-Za-z\d]_[A-Za-z\d]|[.:#>]/;
+// what CODE_SHAPE leaves out that a definition may carry: a lone capitalized word or acronym (Router,
+// Parser, TIMEOUT). Not looked up, only counted (GRAPH_INDEXER_PROMPT_LOG in src/cli/hook.mjs)
+const LONE = /^(?:[A-Z][a-z\d]+|[A-Z][A-Z\d]+)$/;
+// a request about chains of calls or the effect of a change (English and Spanish). Conservative on
+// purpose: a word missing here only skips call_graph, and find_references is still given
+const CALLERS = /\b(affect\w*|impact\w*|break(s|ing)?|callers of (the )?callers|call (chain|path)s?|chains? of calls|entry points?|ends? up calling|reach(es|ed)?|transitive(ly)?|indirect(ly)?|afecta\w*|impacto|rompe\w*|puntos? de entrada|cadena de llamadas|acaba\w* llamando|llega\w*)\b/i;
 
-/** The code names a request mentions, in order of appearance, without duplicates. */
-export function promptNames(prompt) {
-    const text = String(prompt ?? '').slice(0, 20_000);
-    const found = [];
-    const add = (raw, at) => {
-        let n = raw.trim().replace(/\(\)?$/, '').replace(/^[@#]/, '').replace(/[.,;:]+$/, '');
-        if (!n || n.includes('/') || n.includes(' ') || /\.(py|ts|tsx|js|kt|java|go|rs|md|json|ya?ml)$/i.test(n)) return;
-        if (!/^[A-Za-z_][\w.]*$/.test(n) || n.length < 3) return;
-        found.push({ n, at });
-    };
-    for (const m of text.matchAll(SPAN)) add(m[1], m.index);
-    const blank = (s) => ' '.repeat(s.length);
-    const prose = text.replace(SPAN, blank);
-    for (const m of prose.matchAll(QUALIFIED)) add(m[1], m.index);
-    const bare = prose.replace(QUALIFIED, blank); // the parts of a qualified name are not names of their own
-    for (const re of [CAMEL, SNAKE]) for (const m of bare.matchAll(re)) add(m[1], m.index);
-    found.sort((a, b) => a.at - b.at);
-    const seen = new Set();
-    return found.filter(({ n }) => !seen.has(n) && seen.add(n)).map(({ n }) => n).slice(0, 12);
+/** The part of a prompt the user wrote: without the blocks a host adds in tags (one left open runs to the end). */
+export function userText(prompt) {
+    const s = String(prompt ?? '').slice(0, MAX_PROMPT);
+    let out = '', at = 0;
+    HOST_TAG.lastIndex = 0;
+    for (let m; (m = HOST_TAG.exec(s));) {
+        out += s.slice(at, m.index) + ' ';
+        const end = s.indexOf(`</${m[1]}>`, HOST_TAG.lastIndex);
+        if (end < 0) { at = s.length; break; }
+        at = HOST_TAG.lastIndex = end + m[1].length + 3;
+    }
+    return (out + s.slice(at)).trim();
 }
 
-/** Resolve the names to at most MAX_TARGETS symbols: qualified first, then type + member pairs, then unique names. */
-function targets(intel, names) {
+/** The names a request may mean as code, in order, each with whether it was written as code. */
+export function promptNames(text) {
+    const names = [];
+    const add = (id, quoted) => { if (id.length >= 3 && !names.some(n => n.id === id)) names.push({ id, quoted }); };
+    // a lone name in backticks is code even when it is a plain word (`render`)
+    for (const m of String(text).matchAll(CODE_SPAN)) {
+        const a = analyzeQuery(m[1]);
+        if (a.identifiers.length === 1) add(a.identifiers[0], true);
+    }
+    // a request is prose: a single word is a lookup only when written as code, `render` or
+    // render() (namedInQuery for lowercase words, CODE_SHAPE for the rest)
+    for (const id of analyzeQuery(text).identifiers) {
+        const call = text.includes(`${id}()`);
+        // a file name (HANDOFF.md, check.sh) is a file, not a member of a type
+        if (call || (CODE_SHAPE.test(id) && !(/^[^.]+\.[^.]+$/.test(id) && specForPath(id)))) add(id, call);
+    }
+    return names;
+}
+
+/** The single words of a request that promptNames leaves out and a definition may carry (Router, TIMEOUT). */
+export function loneWords(text) {
+    const names = new Set(promptNames(text).map(n => n.id));
+    return [...new Set(analyzeQuery(text).identifiers)].filter(id => id.length >= 3 && LONE.test(id) && !names.has(id));
+}
+
+/**
+ * Which of `words` a definition carries (of the kinds looked up, in a code file), read from the index
+ * at `dbPath` without opening it, and never waiting on it; null when it cannot be read.
+ */
+export async function definedWords(dbPath, words) {
+    if (!words.length) return [];
+    try {
+        const { openReadOnly } = await import('../store/db.mjs');
+        const db = openReadOnly(dbPath);
+        try {
+            const rows = db.prepare(`SELECT DISTINCT s.name, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name_lc IN (${words.map(() => '?').join(', ')})`).all(...words.map(w => w.toLowerCase()));
+            return words.filter(w => rows.some(r => r.name === w && DEFINITIONS.has(r.kind) && codeSpecForPath(r.path)));
+        } finally { db.close(); }
+    } catch { return null; }
+}
+
+/** The definitions the request names, at most MAX_TARGETS: [{ name, sym }]. */
+export async function promptTargets(intel, text) {
+    const { namedInQuery } = await import('../mcp/tools.mjs'); // loaded once a request may name code
     const out = [];
-    const used = new Set();
-    const take = (sym, ...consumed) => {
-        if (!sym || out.some(s => s.id === sym.id) || out.length >= MAX_TARGETS) return;
-        out.push(sym);
-        for (const c of consumed) used.add(c);
-    };
-    const resolve = (name) => {
-        try { return intel.findSymbols(name, { limit: 5 }); } catch { return { matches: [], how: 'none' }; }
-    };
-    for (const n of names.filter(n => n.includes('.'))) {
-        const r = resolve(n);
-        if (r.how === 'qualified' && r.matches.length >= 1) take(r.matches[0], n);
-    }
-    const types = names.filter(n => !n.includes('.') && /^[A-Z]/.test(n));
-    const members = names.filter(n => !n.includes('.') && LOWER.test(n));
-    for (const t of types) for (const m of members) {
-        if (used.has(t) && used.has(m)) continue;
-        const r = resolve(`${t}.${m}`);
-        if (r.how === 'qualified' && r.matches.length >= 1) take(r.matches[0], t, m);
-    }
-    for (const n of names.filter(n => !n.includes('.') && !used.has(n))) {
-        const r = resolve(n);
-        const exact = r.matches.filter(s => s.name === n);
-        if (exact.length === 1) take(exact[0], n);
+    for (const { id, quoted } of promptNames(text)) {
+        if (out.length >= MAX_TARGETS) break;
+        const m = namedInQuery(intel, id, { natural: !quoted }).filter(s => DEFINITIONS.has(s.kind) && codeSpecForPath(s.path));
+        if (!m.length || out.some(t => t.sym.id === m[0].id)) continue;
+        // a bare name several definitions share: find_references would show one of them, a guess
+        // (unless the others are test doubles, and it shows the one outside tests)
+        if (m.length > 1 && !/[.:#>]/.test(id) && (m[0].is_test || m.filter(s => !s.is_test).length > 1)) continue;
+        out.push({ name: id, sym: m[0] });
     }
     return out;
 }
 
-const where = (s) => `${s.path}:${s.start_line}`;
-// the file name only, for the lines the agent reads rather than opens (implementations, callers one level up)
-const brief = (p, line) => `${String(p).split('/').pop()}:${line}`;
-// the code on a line, so a call site can be judged without opening its file
-const code = (intel, p, line) => {
-    const text = intel.fileLines(p)?.[line - 1]?.trim();
-    return text ? `: ${text.length > 100 ? text.slice(0, 99) + '…' : text}` : '';
-};
-// where a type is named in production code, imports aside: for a port, where it is injected, built and implemented
-const typeUses = (intel, type) => {
-    const r = intel.references(type.id, { family: false });
-    return r ? [...r.groups.values()].flat().filter(x => !x.is_test && x.kind !== 'import') : [];
-};
-
-function describe(intel, sym, wantPaths) {
-    const lines = [`${sym.qname} (${sym.kind}, ${where(sym)})`];
-    if (TYPE.has(sym.kind)) {
-        const subs = intel.store.all(`SELECT DISTINCT s.qname, f.path, s.start_line FROM refs r JOIN symbols s ON s.id = r.src_id JOIN files f ON f.id = s.file_id
-            WHERE r.dst_id = ? AND r.kind = 'inherit' ORDER BY f.is_test, f.path LIMIT 8`, sym.id);
-        if (subs.length) lines.push(`  implemented or extended by: ${subs.map(s => `${s.qname} (${brief(s.path, s.start_line)})`).join(', ')}`);
-        // where the type is used: a port built by a lambda or a factory shows up here, not among its subtypes
-        const uses = typeUses(intel, sym);
-        lines.push(`  used in ${uses.length} place${uses.length === 1 ? '' : 's'} in production code${uses.length ? ':' : '.'}`);
-        for (const x of uses.slice(0, 6)) lines.push(`    ${x.path}:${x.line} in ${x.src_qname ?? '(top level)'} (${x.kind})${code(intel, x.path, x.line)}`);
-        if (uses.length > 6) lines.push(`    … ${uses.length - 6} more`);
-        return lines;
+/**
+ * The context for a request: each tool's answer as the tool gives it, within `budget` characters,
+ * or null when the request names no definition.
+ */
+export async function promptContext(intel, prompt, { budget = 3000 } = {}) {
+    const text = userText(prompt);
+    const targets = await promptTargets(intel, text);
+    if (!targets.length) return null;
+    const { callTool } = await import('../mcp/tools.mjs');
+    const paths = CALLERS.test(text);
+    const calls = [];
+    for (const { name, sym } of targets) {
+        calls.push({ label: `find_references "${name}"`, tool: 'find_references', args: { symbol: name } });
+        if (paths && CALLABLE.has(sym.kind)) calls.push({ label: `call_graph "${name}" (callers, depth 2)`, tool: 'call_graph', args: { symbol: name, direction: 'callers', depth: 2, include_tests: false } });
     }
-    if (!CALLABLE.has(sym.kind)) return lines;
-    const impl = intel.inheritance(sym.id, { max: 12 });
-    const runs = [...impl.override, ...impl.inherit];
-    const real = runs.filter(s => !s.is_test), doubles = runs.length - real.length;
-    if (runs.length) lines.push(`  implemented by: ${real.map(s => `${s.qname} (${brief(s.path, s.start_line)})`).join(', ') || 'only test doubles'}${doubles && real.length ? ` (+${doubles} test double${doubles === 1 ? '' : 's'})` : ''}`);
-    const r = intel.references(sym.id, { kinds: ['call', 'new'] });
-    if (!r) return lines;
-    const all = [...r.groups.values()].flat();
-    const prod = all.filter(x => !x.is_test);
-    const tests = all.filter(x => x.is_test);
-    const tag = (x) => (x.confidence === 'exact' ? '' : ` [${x.confidence}]`) + (x.via ? ' (via an implementation)' : '');
-    lines.push(`  ${prod.length} call${prod.length === 1 ? '' : 's'} in production code${tests.length ? `, ${tests.length} in tests (${new Set(tests.map(t => t.path)).size} file(s))` : ''}:`);
-    for (const x of prod.slice(0, MAX_REFS)) lines.push(`    ${x.path}:${x.line} in ${x.src_qname ?? '(top level)'}${tag(x)}${code(intel, x.path, x.line)}`);
-    if (prod.length > MAX_REFS) lines.push(`    … ${prod.length - MAX_REFS} more`);
-    const isTest = (p) => /(^|\/)(tests?|__tests__|spec)\/|\.(test|spec)\.\w+$|Test\.\w+$/.test(p);
-    const plausible = (r.unbound?.plausible ?? []).filter(p => !isTest(p.path));
-    if (plausible.length) {
-        lines.push(`  Possibly one of these too: same-name calls whose receiver type is unknown, in files that mention it (judge by the receiver):`);
-        for (const p of plausible.slice(0, 4)) lines.push(`    ${p.path}:${p.line}${code(intel, p.path, p.line)}`);
-    }
-    lines.push(`  ${plausible.length ? 'Apart from those, this' : 'This'} list is complete and exact: calls through other types that share the name are already left out, so a text search would only add those.`);
-    // a method of a port: the classes that hold the port and the wiring that builds it, which is what a check by its type name looks for
-    const owner = intel.store.get('SELECT p.id, p.qname, p.kind FROM symbols s JOIN symbols p ON p.id = s.parent_id WHERE s.id = ?', sym.id);
-    if (owner && TYPE.has(owner.kind)) {
-        const uses = typeUses(intel, owner);
-        if (uses.length) {
-            lines.push(`  ${owner.qname} itself, every reference in production code apart from imports (where it is injected, built or implemented):`);
-            for (const x of uses.slice(0, MAX_REFS)) lines.push(`    ${brief(x.path, x.line)} in ${x.src_qname ?? '(top level)'} (${x.kind})${code(intel, x.path, x.line)}`);
-            if (uses.length > MAX_REFS) lines.push(`    … ${uses.length - MAX_REFS} more`);
+    const head = 'graph-indexer ran its tools on the code this request names, before the first turn. Each answer below is the tool\'s own, as the tool gives it:';
+    // room for the line that names what was left out, were it all
+    let left = budget - head.length - 60 - calls.reduce((n, c) => n + c.label.length + 2, 0);
+    const parts = [head], cut = [];
+    for (let i = 0; i < calls.length; i++) {
+        const { label, tool, args } = calls[i];
+        // the budget left is shared among the answers not yet given; the shortest form may take more
+        const share = Math.floor(left / (calls.length - i));
+        let block = null;
+        for (const limit of LIMITS) {
+            block = `\n── ${label}\n${await callTool(intel, tool, { ...args, limit })}`;
+            if (block.length < share) break;
         }
+        if (block.length >= left) { cut.push(label); continue; }
+        parts.push(block);
+        left -= block.length + 1;
     }
-    if (wantPaths && prod.length) {
-        const seen = new Set();
-        const hops = [];
-        for (const x of prod) {
-            if (!x.src_qname || seen.has(x.src_qname) || hops.length >= 8) continue;
-            seen.add(x.src_qname);
-            const enc = intel.store.get('SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.qname = ? AND f.path = ? AND s.start_line = ?', x.src_qname, x.path, x.src_line);
-            if (!enc) continue;
-            const up = intel.references(enc.id, { kinds: ['call', 'new'], includeTests: false });
-            const callers = up ? [...up.groups.values()].flat() : [];
-            const shown = [...new Map(callers.map(c => [`${c.src_qname}`, c])).values()].slice(0, 3);
-            const others = shown.filter(c => c.src_qname !== x.src_qname); // a method calling an overload of itself is not a level up
-            hops.push(`    ${x.src_qname} ← ${others.length ? others.map(c => `${c.src_qname ?? '(top level)'} (${brief(c.path, c.line)})`).join(', ') : 'no calls in the code (an entry point: framework, route or main)'}`);
-        }
-        if (hops.length) lines.push('  one level up (who calls each of those):', ...hops);
-    }
-    return lines;
-}
-
-/** The context for a request, or null when it names nothing the index resolves. */
-export function promptContext(intel, prompt) {
-    const names = promptNames(prompt);
-    if (!names.length) return null;
-    const found = targets(intel, names);
-    if (!found.length) return null;
-    const wantPaths = PATHS.test(String(prompt));
-    const blocks = found.map(s => describe(intel, s, wantPaths).join('\n'));
-    return `graph-indexer resolved the code this request names, from the parsed code (exact unless marked). Answer from it; search only for what it does not show:\n${blocks.join('\n')}`;
+    if (cut.length) parts.push(`\nLeft out to fit: ${cut.join(', ')}. Call ${cut.length === 1 ? 'it' : 'them'} for the answer.`);
+    return parts.length > 1 ? parts.join('\n') : null;
 }

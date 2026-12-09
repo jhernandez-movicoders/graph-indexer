@@ -6,13 +6,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CodeIntel } from '../src/query/intel.mjs';
 import { callTool } from '../src/mcp/tools.mjs';
-import { grepPattern } from '../src/cli/hook.mjs';
-import { claudeAgentFile, helperInstructions } from '../src/cli/helper.mjs';
+import { grepPattern, shellReads } from '../src/cli/hook.mjs';
+import { claudeAgentFile, helperInstructions, pluginAgentFile } from '../src/cli/helper.mjs';
 import { makeRepo, writeFile, rmrf } from './helpers.mjs';
+const PREFIX = process.platform === 'win32' ? os.homedir() : '/';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'graph-indexer.mjs');
 // hooks answered in-process, without starting a resident process (test/resident.test.mjs covers that)
@@ -92,12 +94,46 @@ test('hook post-tool: edits get the checker; missed definition searches get the 
     assert.equal(quietEdit.status, 0);
 });
 
+test('hook post-tool: shell edits get the checker; chained shell reads are all resolved', () => {
+    const session = `s-${process.pid}-${Date.now()}`;
+    const run = (payload) => spawnSync(process.execPath, [BIN, 'hook', 'post-tool'], { input: JSON.stringify({ cwd: root, session_id: session, hook_event_name: 'PostToolUse', ...payload }), encoding: 'utf8', env: LOCAL });
+    const ctxOf = (r) => (r.stdout ? JSON.parse(r.stdout).hookSpecificOutput?.additionalContext : null);
+    run({ tool_name: 'Bash', tool_input: { command: 'ls src' } }); // the files changed so far are now known
+    // an edit made by a script, not the edit tool
+    writeFile(root, 'src/wish.ts', `import { Wishlist } from './cart';\nexport function wished(w: Wishlist) {\n  return w.total(1, 2);\n}\n`);
+    const script = run({ tool_name: 'Bash', tool_input: { command: `cd ${root}; python3 - <<'EOF'\nimport re\np = 'src/wish.ts'; s = open(p).read(); open(p, 'w').write(s.replace('total()', 'total(1, 2)'))\nEOF` } });
+    assert.match(ctxOf(script), /graph-indexer check after this edit:[\s\S]*src\/wish\.ts:3/);
+    assert.doesNotMatch(ctxOf(script), /src\/cart\.ts/, 'only what this command changed');
+    // nothing changed since: a test run adds nothing
+    assert.equal(run({ tool_name: 'Bash', tool_input: { command: 'npx vitest run' } }).stdout, '');
+    // three reads chained in one command, while crawling: names from both files are resolved
+    run({ tool_name: 'Bash', tool_input: { command: 'grep -rn "Wishlist" src' }, tool_response: { stdout: 'src/wish.ts:1:x' } });
+    run({ tool_name: 'Bash', tool_input: { command: 'grep -rn "Cart" src' }, tool_response: { stdout: 'src/checkout.ts:1:x' } });
+    const reads = run({ tool_name: 'Bash', tool_input: { command: `cd ${root}; sed -n 1,4p src/checkout.ts; sed -n 1,4p src/wish.ts` } });
+    assert.match(ctxOf(reads), /Cart\.total → src\/cart\.ts:2/);
+    assert.match(ctxOf(reads), /Wishlist\.total → src\/cart\.ts:5/);
+});
+
+test('shell lines: reads after `cd DIR;`, heredoc bodies skipped', { skip: process.platform === 'win32' && 'POSIX paths' }, () => {
+    assert.deepEqual(shellReads('cd /r; sed -n 100,125p a/b.py; sed -n 5,9p /abs/c.py'), [['/r/a/b.py', 100, 125], ['/abs/c.py', 5, 9]]);
+    assert.deepEqual(shellReads("python3 - <<'E'\nprint('sed -n 1,2p x.py; cat y.py')\nE\nhead -20 g.py"), [['g.py', 1, 20]]);
+    assert.deepEqual(shellReads('grep -n "a;b" f.py && nl -ba f.py | sed -n 1,9p'), [['f.py', 1, 9]]);
+});
+
 test('hook subagent-start: the index line and the lookup rules', () => {
     const r = spawnSync(process.execPath, [BIN, 'hook', 'subagent-start'], { input: JSON.stringify({ cwd: root, hook_event_name: 'SubagentStart' }), encoding: 'utf8', env: LOCAL });
     const text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
     assert.match(text, /live index of this repository/);
     assert.match(text, /several tool calls in one message/);
     assert.match(text, /find_references/);
+});
+
+test('hook: --repo names the repository even when the session runs in another directory', () => {
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'gi-session-'));
+    try {
+        const r = spawnSync(process.execPath, [BIN, 'hook', 'subagent-start', '--repo', root], { input: JSON.stringify({ cwd: elsewhere, hook_event_name: 'SubagentStart' }), encoding: 'utf8', env: LOCAL });
+        assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /live index of this repository/);
+    } finally { fs.rmSync(elsewhere, { recursive: true, force: true }); }
 });
 
 test('grep patterns are read from shell commands', () => {
@@ -109,7 +145,9 @@ test('grep patterns are read from shell commands', () => {
 test('init --hooks merges Claude Code hooks idempotently and keeps foreign ones', () => {
     const dir = makeRepo({ '.claude/settings.json': '{"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo mine"}]}]}}\n' });
     try {
-        for (let i = 0; i < 2; i++) spawnSync(process.execPath, [BIN, 'init', '--repo', dir, '--hooks', '--agents', 'claude'], { encoding: 'utf8' });
+        // a PATH without an installed graph-indexer, so the hooks run it through npx on any machine
+        const env = { ...process.env, PATH: ['/usr/bin', '/bin'].join(path.delimiter) };
+        for (let i = 0; i < 2; i++) spawnSync(process.execPath, [BIN, 'init', '--repo', dir, '--hooks', '--agents', 'claude'], { encoding: 'utf8', env });
         const cfg = JSON.parse(fs.readFileSync(path.join(dir, '.claude/settings.json'), 'utf8'));
         const post = cfg.hooks.PostToolUse.flatMap(e => e.hooks.map(h => h.command));
         assert.equal(post.filter(c => c === 'echo mine').length, 1);
@@ -144,8 +182,10 @@ test('init writes the structural helper for Claude Code once, keeps a user file 
             spawnSync(process.execPath, [BIN, 'init', '--repo', skipped, '--agents', 'claude', '--no-helper'], { encoding: 'utf8' });
             assert.ok(!fs.existsSync(path.join(skipped, '.claude/agents')));
         } finally { rmrf(skipped); }
-        const plugin = path.join(path.dirname(BIN), '..', 'integrations', 'claude-code', 'agents', 'code-structure.md');
-        assert.equal(fs.readFileSync(plugin, 'utf8'), claudeAgentFile(), 'regenerate integrations/claude-code/agents/code-structure.md from src/cli/helper.mjs');
+        for (const [dir, want] of [['claude-code-local', claudeAgentFile()], ['claude-code', pluginAgentFile()]]) {
+            const plugin = path.join(path.dirname(BIN), '..', 'integrations', dir, 'agents', 'code-structure.md');
+            assert.equal(fs.readFileSync(plugin, 'utf8'), want, `regenerate integrations/${dir}/agents/code-structure.md from src/cli/helper.mjs`);
+        }
         // through a shell, the same instructions name the CLI's commands
         const cli = helperInstructions({ cli: '/x/gi' });
         assert.match(cli, /`\/x\/gi refs <Name> --kind inherit`/);
@@ -161,13 +201,15 @@ test('init: OpenCode/Kilo Code, Junie and Zed configuration in their formats; De
         assert.equal(r.status, 0, r.stderr);
         const kilo = JSON.parse(fs.readFileSync(path.join(dir, 'kilo.json'), 'utf8'));
         assert.equal(kilo.model, 'x', 'keeps the existing Kilo config');
-        assert.deepEqual(kilo.mcp['graph-indexer'], { type: 'local', command: ['npx', '-y', 'graph-indexer@3', 'serve'], enabled: true });
+        // on Windows npx is written by absolute path, so the repository's own npx.cmd is never run
+        const npx = process.platform === 'win32' ? path.join(path.dirname(process.execPath), 'npx.cmd') : 'npx';
+        assert.deepEqual(kilo.mcp['graph-indexer'], { type: 'local', command: [npx, '-y', '--prefix', PREFIX, 'graph-indexer@3', 'serve'], enabled: true });
         assert.ok(!fs.existsSync(path.join(dir, 'opencode.json')), 'an existing kilo.json is used instead');
         const junie = JSON.parse(fs.readFileSync(path.join(dir, '.junie/mcp/mcp.json'), 'utf8'));
-        assert.deepEqual(junie.mcpServers['graph-indexer'].args, ['-y', 'graph-indexer@3', 'serve']);
+        assert.deepEqual(junie.mcpServers['graph-indexer'].args, ['-y', '--prefix', PREFIX, 'graph-indexer@3', 'serve']);
         const zed = JSON.parse(fs.readFileSync(path.join(dir, '.zed/settings.json'), 'utf8'));
         assert.equal(zed.tab_size, 2);
-        assert.deepEqual(zed.context_servers['graph-indexer'], { command: 'npx', args: ['-y', 'graph-indexer@3', 'serve'], env: {} });
+        assert.deepEqual(zed.context_servers['graph-indexer'], { command: npx, args: ['-y', '--prefix', PREFIX, 'graph-indexer@3', 'serve'], env: {} });
         assert.match(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8'), /graph-indexer:start/);
         assert.ok(JSON.parse(fs.readFileSync(path.join(dir, '.claude/settings.json'), 'utf8')).hooks.PostToolUse, 'Devin runs the Claude Code hooks');
         assert.match(r.stdout, /Devin: reads AGENTS\.md and the Claude Code hooks/);

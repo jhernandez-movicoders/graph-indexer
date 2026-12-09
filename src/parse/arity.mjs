@@ -4,6 +4,7 @@
  * ({ n, open }, open = a spread/splat makes n a lower bound). Used by the edit checker to spot
  * call sites that no longer match a changed signature, without compiling anything.
  */
+import { escapeRegExp } from '../util/regex.mjs';
 
 const PARAM_LIST_TYPES = new Set(['formal_parameters', 'parameters', 'parameter_list', 'function_value_parameters', 'method_parameters',
     'lambda_parameters', 'block_parameters', 'parameter_clause']);
@@ -58,8 +59,8 @@ export function paramArity(def, { method = false, lang = '', isStatic = false, d
         if (t === 'keyword_separator') { keywordOnly = true; continue; }
         if (SKIP_PARAM.test(t)) continue;
         const text = p.text;
-        // the receiver: Python self/cls (not for staticmethods), TS `this: T`
-        if (first && py && method && !isStatic && !decorators.some(d => /staticmethod/.test(d)) && /^(self|cls)\b/.test(text)) { first = false; continue; }
+        // the receiver: Python self/cls (a classmethod's cls too, though it counts as static), TS `this: T`
+        if (first && py && method && !decorators.some(d => /staticmethod/.test(d)) && (!isStatic || /^cls\b/.test(text)) && /^(self|cls)\b/.test(text)) { first = false; continue; }
         first = false;
         if (/^this\s*[:?]/.test(text)) continue;
         if (VARIADIC.test(t) || /^(\.\.\.|\*\*?)/.test(text) || /^params\s/.test(text) || /\bvararg\b/.test(text) || /\.\.\.\s*\w*$/.test(text) && lang === 'go') { max = Infinity; continue; }
@@ -72,6 +73,36 @@ export function paramArity(def, { method = false, lang = '', isStatic = false, d
         if (!optional && !(keywordOnly && py && /=/.test(text))) min += names;
     }
     return { min, max };
+}
+
+/**
+ * The names a Python definition accepts as keyword arguments: { names, open } (open: it takes
+ * `**kwargs`), or null when its call sites say nothing about it (a property, a descriptor) or it
+ * is not Python. Positional-only parameters (before `/`) are not keywords.
+ */
+export function paramKeywords(def, { lang = '', decorators = [] } = {}) {
+    if (lang !== 'python' || decorators.some(isDescriptorDecorator)) return null;
+    const params = paramsNodeOf(def);
+    if (!params || params.type === 'identifier') return null;
+    let names = new Set(), open = false;
+    for (const p of params.namedChildren) {
+        const t = p.type;
+        if (t === 'positional_separator') { names = new Set(); continue; }
+        if (t === 'dictionary_splat_pattern' || /^\*\*/.test(p.text)) { open = true; continue; }
+        if (t === 'keyword_separator' || t === 'list_splat_pattern' || /^\*/.test(p.text) || /comment/.test(t)) continue;
+        const name = t === 'identifier' ? p : p.childForFieldName('name') ?? p.namedChildren.find(c => c.type === 'identifier');
+        if (name) names.add(name.text);
+    }
+    return { names, open };
+}
+
+/** The keyword names a call passes (`f(a, key=1)` → ['key']). */
+export function callKeywords(call) {
+    const args = call.childForFieldName('arguments') ?? call.namedChildren.find(c => ARG_LIST_TYPES.has(c.type));
+    if (!args) return [];
+    const out = [];
+    for (const c of args.namedChildren) if (c.type === 'keyword_argument') { const n = c.childForFieldName('name'); if (n) out.push(n.text); }
+    return out;
 }
 
 /** Node of the call whose callee name sits at (row, column), with its argument list. */
@@ -99,6 +130,8 @@ export function callArgc(call) {
         }
         return null;
     }
+    // Python `f(x for x in xs)`: the generator is the one argument, not its parts
+    if (args.type === 'generator_expression') return { n: 1, open: false };
     let n = 0, open = false;
     for (const c of args.namedChildren) {
         if (/comment/.test(c.type)) continue;
@@ -117,7 +150,7 @@ export function callArgc(call) {
  */
 export function sigArity(sig, name) {
     if (!sig) return null;
-    const m = new RegExp(`(?:^|[^\\w$])${name.replace(/[$]/g, '\\$')}\\s*(?:<[^()]*>)?\\s*\\(`).exec(sig);
+    const m = new RegExp(`(?:^|[^\\w$])${escapeRegExp(name)}\\s*(?:<[^()]*>)?\\s*\\(`).exec(sig);
     if (!m) return null;
     let depth = 0, cur = '', min = 0, max = 0, done = false;
     const param = (p) => {
@@ -135,6 +168,67 @@ export function sigArity(sig, name) {
         if (ch === ',' && depth === 0) { param(cur); cur = ''; } else cur += ch;
     }
     return done ? { min, max } : null;
+}
+
+const WORD = /\w/;
+const SPACE = /\s/;
+/**
+ * The text without its annotations: `@Name`, its `(arguments)` up to the first `)` when there is
+ * one, and the spaces after it. A single pass: the regular expression it replaces took quadratic
+ * time on `@0(` repeated with no `)` (CodeQL js/polynomial-redos).
+ */
+function stripAnnotations(p) {
+    let out = '', i = 0, noClose = false;
+    while (i < p.length) {
+        if (p[i] !== '@' || !WORD.test(p[i + 1] ?? '')) { out += p[i++]; continue; }
+        let j = i + 1;
+        while (j < p.length && WORD.test(p[j])) j++;
+        if (p[j] === '(' && !noClose) {
+            // once no `)` is left after one point, none is left after any later one
+            const k = p.indexOf(')', j);
+            if (k < 0) noClose = true; else j = k + 1;
+        }
+        while (j < p.length && SPACE.test(p[j])) j++;
+        i = j;
+    }
+    return out;
+}
+
+/**
+ * Parameter types read from a stored Java-like signature (`final void append(char c, int[] xs)`):
+ * the text before each parameter's name, `...` kept as a trailing `...`. Null when unreadable.
+ */
+export function sigParamTypes(sig, name) {
+    if (!sig) return null;
+    const m = new RegExp(`(?:^|[^\\w$])${escapeRegExp(name)}\\s*(?:<[^()]*>)?\\s*\\(`).exec(sig);
+    if (!m) return null;
+    const out = [];
+    let depth = 0, cur = '';
+    const param = (p) => {
+        p = stripAnnotations(p).replace(/\bfinal\s+/g, '').trim();
+        if (!p) return;
+        const k = p.search(/[\w$]+\s*$/);
+        out.push(k > 0 ? p.slice(0, k).trim() : p);
+    };
+    for (let i = m.index + m[0].length; i < sig.length; i++) {
+        const ch = sig[i];
+        if (ch === ')' && depth === 0) { param(cur); return out; }
+        if ('([{<'.includes(ch)) depth++;
+        else if (')]}>'.includes(ch)) depth--;
+        if (ch === ',' && depth === 0) { param(cur); cur = ''; } else cur += ch;
+    }
+    return null;
+}
+
+/** A Java type as overloads compare it: `final List<String>` → `List`, `java.net.URL` → `URL`, arrays kept (`int[]`). */
+export function simpleParamType(t) {
+    if (!t) return null;
+    let s = String(t).replace(/@\w+(\([^)]*\))?\s*/g, '').replace(/\bfinal\s+/g, '').trim();
+    let dims = '';
+    s = s.replace(/(\s*\[\s*\])+$/, (m) => { dims = '[]'.repeat((m.match(/\[/g) ?? []).length); return ''; });
+    if (/\.\.\.$/.test(s)) { s = s.slice(0, -3); dims += '[]'; }
+    s = s.replace(/<.*>$/s, '').trim().split('.').pop();
+    return /^[A-Za-z_$][\w$]*$/.test(s) ? s + dims : null;
 }
 
 /** Does a call passing `a` arguments fit a definition accepting `r`? */

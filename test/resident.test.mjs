@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { socketPath, askResident, startResident } from '../src/cli/resident.mjs';
-import * as pluginClient from '../integrations/claude-code/hooks/gi-hook.mjs';
+import * as pluginClient from '../integrations/claude-code-local/hooks/gi-hook.mjs';
 import { makeRepo, rmrf } from './helpers.mjs';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'graph-indexer.mjs');
@@ -74,33 +74,6 @@ test('daemon: hooks and CLI queries through the resident give the same output as
     }
 });
 
-test('prompt hook: on a new checkout it waits for the index the session start is building', async () => {
-    const root = makeRepo({
-        'src/Port.kt': 'package probe\n\nfun interface RefreshPort {\n    fun execute()\n}\n',
-        'src/Use.kt': 'package probe\n\nclass Controller(private val refresh: RefreshPort) {\n    fun post() { refresh.execute() }\n}\n',
-    });
-    const env = { ...process.env };
-    delete env.GRAPH_INDEXER_RESIDENT;
-    const run = (event, payload) => new Promise((resolve) => {
-        const c = spawn(process.execPath, [BIN, 'hook', event], { env, stdio: ['pipe', 'pipe', 'ignore'] });
-        let out = '';
-        c.stdout.on('data', (d) => { out += d; });
-        c.on('close', () => resolve(out));
-        c.stdin.end(JSON.stringify({ cwd: root, session_id: `prompt-wait-${process.pid}`, ...payload }));
-    });
-    try {
-        assert.ok(!fs.existsSync(path.join(root, '.graph-indexer', 'index.db')), 'no index yet');
-        await run('session-start', { hook_event_name: 'SessionStart', source: 'startup' }); // launches the build and returns
-        const out = await run('prompt', { hook_event_name: 'UserPromptSubmit', prompt: 'Who calls `execute` of `RefreshPort`?' });
-        assert.match(JSON.parse(out).hookSpecificOutput.additionalContext, /src\/Use\.kt:4 in Controller\.post/);
-    } finally {
-        const resident = await askResident(root, { op: 'ping' }, { version: VERSION });
-        if (resident) process.kill(resident.pid, 'SIGTERM');
-        await sleep(300);
-        rmrf(root);
-    }
-});
-
 test("the Claude Code plugin's hook client finds the same socket and relays through any resident version", async () => {
     const root = makeRepo({ 'a.js': 'export const a = 1;\n' });
     const long = path.join(root, 'x'.repeat(90));
@@ -109,7 +82,7 @@ test("the Claude Code plugin's hook client finds the same socket and relays thro
         for (const r of [root, long]) assert.equal(pluginClient.socketPath(r), socketPath(r));
         const handle = async (req) => (req.op === 'hook' ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `seen ${req.event} ${req.input.tool_name}` } }) : null);
         const res = await startResident({ root, version: 'some-other-version', handle });
-        const client = path.join(path.dirname(BIN), '..', 'integrations', 'claude-code', 'hooks', 'gi-hook.mjs');
+        const client = path.join(path.dirname(BIN), '..', 'integrations', 'claude-code-local', 'hooks', 'gi-hook.mjs');
         const out = await new Promise((resolve) => {
             const c = spawn(process.execPath, [client, 'post-tool'], { stdio: ['pipe', 'pipe', 'ignore'] });
             let text = '';

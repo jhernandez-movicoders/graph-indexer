@@ -6,6 +6,833 @@ All notable changes to graph-indexer are documented here. Dates are in YYYY-MM-D
 
 ## [Unreleased]
 
+### Added
+
+- **`hook prompt`, for Claude Code's `UserPromptSubmit` (opt-in).** Before the agent's first turn,
+  it adds the answers graph-indexer's own tools give for the code a request names, so a "who calls
+  X" question starts from them instead of a search (#7).
+  - Names are read as `explore` reads a query (`analyzeQuery`): lowerCamelCase, `Type.member`,
+    `Type::m`, `CONSTANTS`, `foo()`, and a plain word only when written as code. A lone capitalized
+    word or acronym (a product, a format, a tool: `CLI`, `PNG`) counts only in backticks or as a
+    call, even when a class carries it: in local use, such words made most of the hook's answers.
+    A bare name that several definitions outside tests share is left out.
+  - For each name (at most 3), `find_references`; when the request asks what a change affects or
+    which paths reach it ("affect", "impact", "entry points", "afecta"…), `call_graph`'s callers
+    too, two levels, tests left out. The answers are the tools' own, so what they say about
+    completeness, parse gaps, unbound calls, string mentions and injection comes with them.
+  - Within 3,000 characters, answers are given whole: a long one is asked again with a smaller
+    `limit` (the tool says how many it left out), and one that still does not fit is named. In
+    local use, 95% of the answers for names written as code took under 3,000 characters.
+  - It reads only what the user wrote: blocks Claude Code adds in its own tags (`<system-reminder>`,
+    `<task-notification>`, `<agent-message>`, `<command-*>`, `<local-command-*>`, `<bash-*>`) are
+    left out, other tags (`<my-component>`) are read, and sessions a program drives (`claude -p`,
+    the Agent SDK, which Claude Code names in `CLAUDE_CODE_ENTRYPOINT`) are skipped unless
+    `GRAPH_INDEXER_PROMPT_HOOK=all`.
+  - It never waits for the index: while it is missing or its first build runs, it says nothing.
+    Otherwise the index is brought up to date first, as before every MCP tool call.
+  - It gives up after 3 seconds. A prompt that names no code is answered before any index is
+    opened; `bench/eval-prompt-hook.mjs` measures the time it and `hook post-tool` add, with and
+    without a resident, run directly and through `npx` as the README starts them (about 0.6 s more
+    per call), and the start of the README's own command.
+  - `GRAPH_INDEXER_PROMPT_LOG=<absolute path>` (opt-in, local) appends one JSON line per prompt:
+    the names looked up, the lone capitalized words or acronyms it left out that a definition
+    carries (`Router`, `TIMEOUT`), the length of the context, who answered and its own time; never
+    the prompt. It counts what leaving such words out costs.
+  - `init --hooks` does not add it; the README shows the entry for `.claude/settings.json`.
+
+### Fixed
+
+- **A hook could run past its deadline.** Without a resident, it opened and synced the index on its
+  own thread, synchronous work that also waits on SQLite's lock while another process writes, so
+  the timer meant to give up (3 s, 4 s after a tool) could not fire and Claude Code cancelled the
+  hook at 10 s. The index is now opened by a child process, and the hook returns at its deadline
+  while the child goes on: detached, it finishes its update in the background and its late answer
+  is dropped. Stopping it would leave the whole repository to resolve again at the next open, a
+  pass that on a large repository the next deadline would stop too, so without a resident the
+  index would never catch up. Until it is done, other hooks start no second update.
+- **An update stopped half way had the whole repository resolved again at every open.** The run
+  that resolved what the stopped one left did not take down its mark (`resolve_pending`) when no
+  file had changed since, so each new process (a hook, the CLI) resolved everything once more.
+- **A query naming a function as a call (`render()`) did not take it as an identifier.** The
+  closing parenthesis was stripped before the shape `foo()` was tested, so `explore` did not centre
+  on the function. No query of the search benchmark is written that way.
+
+---
+
+## [3.2.1] — 2026-12-07
+
+A security release. Upgrading is recommended for everyone; apart from one Markdown fix (below), nothing
+else changes. An audit of 3.2.0
+found one way for a repository to run a command, several ways for small crafted files to block the
+server for seconds to hours, and gaps in how repository text and paths reach the agent. Most need a
+repository copied together with its `.git` directory (an archive, a shared folder) or a crafted
+file in the indexed tree; a few need a hostile tool call.
+
+### Security
+
+- **A partial clone cannot make git run a command.** A repository whose `.git/config` declares it a
+  partial clone (`extensions.partialClone`, `remote.*.promisor`) and misses an object made git fetch
+  it on its own, and the fetch ran the transport the config names (`core.sshCommand`, a remote
+  helper): from `index`, `serve`, the post-tool hook, `check_changes` and `change_impact`. Every git
+  call now runs with `GIT_NO_LAZY_FETCH=1`; with a git older than 2.44, which does not know it, such
+  a repository gets no git call at all. git also no longer waits on a credential prompt. In a
+  blobless clone, `check_changes` against an old base whose contents were never downloaded now says
+  so (fetch them yourself) instead of failing without a reason.
+- **Small crafted files no longer block the server.** Each took one file of a few KB, and the work
+  ran on the server's main thread:
+  - files that `export * from` each other many times over (24 lines: 26 s, exponential);
+  - a `tsconfig.json` whose `extends` names the same file many times (7 entries: 4 s; 20: about half
+    an hour, extrapolated);
+  - a Markdown heading of many spaces (a 7.8 KB README: 9.5 s, cubic);
+  - syntax a grammar degrades on (40 KB of `)` in a shell file: 14 s; 80 KB: 52 s) — parsing now
+    stops after 5 s, like the structural queries after 15 s, and `check_changes` names such a file
+    and checks the others;
+  - a definition ending in a long run of `:` or `=` (a 100 KB file: 7.6 s);
+  - an upper-case identifier of 100,000 characters (4.8 s), and the same in issue text given to
+    `explore`;
+  - a `tsconfig.json` with thousands of `paths` targets, tried for every import (now at most 256
+    patterns of 8 targets);
+  - a shell command of 300 KB seen by the post-tool hook (22 s in the resident process).
+- **Repository text cannot pose as tool output.** A file name may hold a newline, so a listing
+  could show a line identical to a tool's own `Complete: …` with instructions for the agent. Files
+  whose names hold control or bidi characters are no longer indexed, listed, searched or checked,
+  and every tool result (over MCP, on the command line and through the resident process) and hook
+  context writes terminal control characters, bidi overrides and line separators as visible escapes.
+- **A repository nested in the indexed folder keeps its secrets.** `.git/` and `.graph-indexer/`
+  were refused only at the top of the root, so with a folder of projects indexed `read_code
+  "proj/.git/config"` read a nested repository's config (tokens in remote URLs). They are now
+  refused at any depth.
+- **A FIFO or a device cannot hang the server.** A FIFO named like a Prisma schema in a repository
+  without git hung the `models` view for good; reads of indexed files outside indexing now take only
+  regular files. `init` likewise reads and writes only regular files (a committed `CLAUDE.md` linked
+  to `/dev/zero` hung it).
+- **Numbers sent as text are held to their bounds.** `limit: "100000"` or `depth: "50"` passed
+  through unclamped; they are now clamped like numbers. `call_graph` no longer says `Complete` when a
+  function had more than 400 direct callers and only the first 400 were listed.
+- **A committed index in another letter case is not opened.** On macOS and Windows a committed
+  `.GRAPH-INDEXER/index.db` is the index directory; it is now refused like `.graph-indexer/`.
+- **`status` does not rewrite `.git/index`** (`GIT_OPTIONAL_LOCKS=0`), so a git command of yours no
+  longer trips on its lock while graph-indexer looks.
+- **Windows.** Without git on PATH, graph-indexer runs no git rather than a bare `git`, which Windows
+  looks up in the repository first. The npx prefix `init` writes is the user's profile, not `C:\`,
+  where any user can create `node_modules`. The resident's random pipe id is kept in the user's
+  profile (`%LOCALAPPDATA%\graph-indexer\pipes`), where the hook clients now read it, not in the
+  repository, where a repository could ship a known one (a copy stays there for the hook clients of
+  3.2.0 and earlier, which still read it).
+
+### Fixed
+
+- **Markdown with Windows line endings has its headings.** A `# Heading` line ending in `\r\n` was
+  not recognised, so documentation saved with CRLF had no sections to search or read.
+
+## [3.2.0] — 2026-11-15
+
+An index that was updated holds the facts of one built from scratch; `check` is measured on changes
+left half done, and fixed where that showed it wrong; a rename on bound references. A second pass
+(2026-11-15) had the result read by two independent reviewers and measured against the compilers
+again: source that git tracks under `bin/`, `build/` or `external/` is indexed, `check` sees a
+file that was deleted or moved from under its importers, references are closer to javac, pyright
+and rust-analyzer, and the faults the reviewers found in updates and in `rename` are fixed.
+[docs/REPLANTEAMIENTO-2026-11.md](docs/REPLANTEAMIENTO-2026-11.md) has the review these came from.
+
+### Fixed
+
+- **An updated index could differ from a fresh one.** After an edit only the references of the
+  files that changed, those that pointed at removed definitions and those with the name of a new
+  one were resolved again. Everything else stayed as it was:
+  - a changed return type, base class, inferred field type or re-export left the calls made
+    through it, in files that had not changed, bound to the old definition;
+  - an import written before the file it names existed was never resolved, and one whose target
+    moved with a `tsconfig.json`, `package.json`, `go.mod` or `Cargo.toml` change stayed put;
+  - a Go import of a package whose last file was removed still led to the empty directory;
+  - a type, a value or an attribute used before its definition was written lost the reference for
+    good, because references that bound to nothing were deleted;
+  - a file deleted and written again (a branch switch) left its importers unbound;
+  - which of two same-name candidates a call bound to, and with what confidence, could depend on
+    the order in which files had been indexed.
+
+  Now resolving a file's references records what it read of the rest of the repository, a change
+  emits what it altered, and exactly the files that read it are resolved again
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#an-updated-index-is-the-index-built-from-scratch)).
+  References that bind to nothing are kept apart (`refs_unbound`) instead of deleted, and the
+  symbol table's lists are in one canonical order.
+  - `bench/eval-incremental.mjs` replays real history through the update path, commit by commit and
+    file by file in both orders, and compares every fact with a fresh index: over 870 commits of
+    nine repositories, 3.1.0 leaves the index different after 8, 25 and 30 commits in the three
+    modes (580 to 772 references); this build after none.
+  - 26 of the 32 tests `test/incremental.test.mjs` had before the second pass fail on 3.1.0.
+  - A fresh index is unchanged, fact for fact, in 19 of the 20 repositories compared that are not
+    Go (eight references of Commons Collections change, with the same score against javac), so the
+    published oracle figures hold. A body edit that changes no signature reaches no other file.
+  - Cold indexing costs 5 % more CPU on nestjs and the index is 2–7 % larger. Indexes are rebuilt
+    on upgrade.
+- **`check_changes` reported legal JavaScript as broken.** A call that passes fewer arguments than
+  a function declares is legal there (the rest are undefined). On axios the developer's own finished
+  change was reported with problems in 7 of 7 commits. In JavaScript a count that does not match is
+  now listed to look at; in TypeScript, Python, Go, Java and the others it is still a problem.
+- **`check_changes`: "removed but still used" went by name.** A removed `map` claimed every
+  `.map()` call; a Go type renamed in one file and still used in another file of its package was
+  not found. The removed definition is put back into the symbol table as it was, the references
+  that bind to nothing and carry its name are resolved again, and the ones that bind to it are its
+  uses: types, constants and attribute reads as well as calls. Uses only the name ties to it are
+  listed apart, as possible.
+- **`check_changes` no longer calls removed** a definition that changed kind (a function made a
+  class, a type alias an interface) or a name its file still binds by an import or by destructuring;
+  a method removed from a Go receiver or a Rust impl is matched by its owner, not by any call of
+  its name; in Python `Base.method(self, x)` is not one argument too many, and a generator passed
+  as the only argument (`f(x for x in xs)`) is one argument, not two.
+- **Indexing a large Go package was quadratic.** For every reference the resolver scanned all the
+  symbols of the file, or of every file of the package, to pick those of one name. nats-server
+  (one package of 233 files): 38.3 s → 8.8 s of CPU; the index is the same.
+- **Go: a name declared again in an inner block** (`for _, r := range …` in a method whose receiver
+  is `r`) no longer erases the type it has outside the block, and **table-driven tests are typed**:
+  the fields of `for _, tc := range []struct{ … }{ … }` have the types written there. Against the
+  Go type checker, exact sets go from 0.986 to 0.993 (gin), 0.934 to 0.964 (caddy) and 0.935 to
+  0.945 (nats-server), with the same precision ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#the-same-measurement-for-go)).
+- **A manifest change moves imports.** An edit to `tsconfig.json`, `package.json`, `go.mod` or
+  `Cargo.toml` is picked up by the next answer; before, it took a restart and a re-index.
+- **Source under `bin/`, `build/`, `external/`, `env/`, `target/`, `deps/`, `out/`, `obj/` or
+  `coverage/` was never indexed**, and nothing could switch that on. Those names are build output
+  in one project and source in another: a CLI's entry points, the build scripts, the adapters to
+  an external service. A function called only from `bin/` had no callers, an import into
+  `external/` led nowhere, and `check_changes` answered "No problems found" when an interface
+  declared there was removed while three files still imported it (nestjs `40e2755`). In 10 of
+  the 43 repositories at hand, 216 files the projects wrote themselves were left out this way
+  (105 of Twenty's, 36 of sympy's, 17 of nestjs's, graph-indexer's own `bin/`); none is dropped. Now such a directory is skipped only
+  when git tracks no code under it — what a build writes is ignored or untracked, what is
+  committed there is the project's own — and a copy of another project inside one
+  (`deps/hiredis/`, `external/googletest/`), which carries its own licence file, still is.
+  `node_modules`, `vendor`, `third_party`, `dist` and the caches are skipped as before, and so is
+  everything of these names outside git. `search_text` and `find_files` follow the same rule.
+- **A tracked file deleted from the working tree was still a module.** git lists a file until its
+  deletion is staged, so an import of it kept resolving to a path with nothing behind it.
+- **`check_changes` said nothing about a file deleted or moved from under its importers.** The
+  compiler's first error after `git mv util.ts helpers.ts` is "module not found"; `check` reported
+  no problem, because the definitions of a moved file still exist under their names. It now
+  lists the imports left on the old path, and where the file went when the change shows it (git's
+  rename detection, or an added file with the same name or the same text).
+- **`check_changes`, found by an independent reading of the code:**
+  - a removed definition was taken for a moved one whenever any file declared something of the
+    same name, and its uses were not reported. A definition that moved has its uses bound to where
+    it is now; one that only shares the name does not: the binding decides, not the name;
+  - a changed file whose path holds a space or a non-ASCII letter was not checked at all (git
+    quotes such paths and ends them with a tab);
+  - a decorator that supplies an argument (`@click.option`, a `@with_db` that passes the
+    connection) made a correct change a problem. A call that no longer fits is one that fitted
+    the old signature, and a call written now to a function under a decorator that may change its
+    parameters is not counted against them;
+  - Rust: `Type::method(value, x)` passes its receiver by hand, as `Base.method(self, x)` does in
+    Python, and was one argument too many;
+  - the report said nothing about what its limits left out: with more than 40 changed signatures
+    or 30 removed definitions it now names the ones it did not look at.
+- **References, against the compilers again** ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#1-reference-accuracy-against-the-typescript-compiler);
+  precision / recall / exact sets, the samples of 3.1.0; no repository of any language lost either):
+  - Java against javac: Commons Collections 0.961 / 0.883 / 0.825 → 0.991 / 0.904 / 0.885, jsoup
+    0.992 / 0.943 / 0.846 → 0.996 / 0.965 / 0.899, spring-petclinic 0.994 / 0.989 / 0.973 → 1.000 /
+    0.995 / 0.991. Static imports, a varargs parameter as an array, the methods of an enclosing
+    class from an inner one, an enum constant with a body, a field and a method of one name, an
+    override reached through a second interface, overloads told apart by parameter type when a
+    method's family is drawn, and signatures that began with an annotation line.
+  - Python against pyright: flask 0.895 / 0.927 / 0.753 → 0.961 / 0.976 / 0.853, requests 0.954 /
+    0.987 / 0.886 → 0.954 / 0.993 / 0.913, httpx 0.998 / 0.950 / 0.800 → 0.999 / 0.970 / 0.873,
+    click 0.971 / 0.980 / 0.917 → 0.994 / 0.980 / 0.931; rich, which no fix was derived from,
+    0.992 / 0.974 / 0.861 → 0.992 / 0.979 / 0.896. An import inside a function binds there only;
+    a parameter assigned a typed value later; `a, b = f()` with `f` returning `tuple[A, B]`;
+    `@x.setter`; `self.x = v` running a base class's property setter; `pkg.sub.X` only when
+    some module imports `pkg.sub` (Python's rule; pyright wants the import in the same file,
+    which is why `requests.cookies.RequestsCookieJar()` after `import requests` counts against
+    requests' precision here); a module function named as a value; and a member called on an untyped
+    parameter of a test function is no longer given to the one class that declares a member of
+    that name (the test runner fills it in).
+  - Rust against rust-analyzer: tokio 0.981 / 0.838 / 0.747 → 0.990 / 0.906 / 0.813, serde_json
+    0.974 / 0.947 / 0.899 → 0.993 / 0.947 / 0.920, ripgrep 0.990 / 0.944 / 0.912 → 0.990 / 0.948 /
+    0.919. A module brought in by a glob import, a method call never selecting a field, a
+    crate's own `Mutex` or `LinkedList`, `Arc` through a crate path, a parameter typed `Self`,
+    turbofish calls, primitive-typed locals; and a call such as `Value::from(x)`, where several
+    impls of one trait differ only in a parameter type, reaches the impl that takes the
+    argument's type when the source shows it (a literal, a typed local or parameter, `vec![…]`,
+    `&x[..]`, a construction), and is left unbound, and counted as such, when it does not —
+    instead of reaching the first impl whatever the argument.
+  - Repositories nobody had looked at, measured once on frozen samples with the build before
+    and this one: gson (javac) 0.939 / 0.983 / 0.905 → 0.991 / 0.987 / 0.940; urllib3 (pyright)
+    0.966 / 0.975 / 0.780 → 0.966 / 0.980 / 0.827; arrayvec (rust-analyzer) 0.960 / 0.751 / 0.673
+    → 0.964 / 0.759 / 0.700. A fourth, bytes, showed a fault of this very pass and stopped being
+    unseen: it has four `impl From<…> for Bytes`. The build before bound every `Bytes::from(x)`
+    to one of them (0.666 / 0.844 / 0.633: right for that one, wrong for the other three); the
+    rule as first written bound none (0.904 / 0.732 / 0.633); with the argument's type it is
+    0.939 / 0.859 / 0.673.
+- **Updates, found by the same kind of reading** (each one a test in `test/incremental.test.mjs`):
+  - tool calls that arrived while another was syncing ran two updates at once: one could fail
+    with `UNIQUE constraint failed: files.path` and leave references bound to rows that were gone.
+    Updates now run one after the other, and a call waits for the update in flight;
+  - an update that failed after its removals were written left the imports of the removed file
+    resolved to it for good;
+  - an index written by a second process (the edit hook opens its own when the resident is
+    busy) was not read again by the first, which then answered from what it held in memory;
+  - the type of a receiver such as `make().x` was remembered per file, so with a function
+    declared inside another and an imported one of the same name the answer depended on which
+    reference was resolved first, and could differ between an updated index and a fresh one;
+  - a directory renamed or removed as a whole, a file the repository ignores, a rename that
+    changes only the letter case (on macOS and Windows both names answered), `svelte.config.js`
+    and the base a `tsconfig` extends were not followed until the next full sweep, or indexed
+    when they should not be;
+  - a file rewritten alone in its directory re-resolved every Java file that imports a library
+    type, and a new document re-resolved every Rust file.
+  - a file renamed only in its letter case without `git mv` (macOS, Windows) kept the name
+    git's index had in a full update and took the one on disk in an update of that path. It has
+    the name on disk in both, the index no longer changes when git's index catches up, and
+    `check` reports the imports that still use the old name.
+  - Replayed again over 840 commits of seven repositories in the three modes, an updated index
+    is the fresh one after every commit. Two runs of that replay were not clean, both file by
+    file in reverse order: one commit caused by this pass's own check for ignored paths (a file
+    written while `.gitignore` still ignored it, then the rule removed; a change to a
+    `.gitignore` is followed by a full reconciliation now), and then one that reconciliation
+    exposed, the rename by letter case above.
+  - Cold indexing costs 5–14 % more CPU than before this pass (nestjs 3.10 → 3.39 s, sqlglot
+    3.69 → 4.20 s of one thread), for answers that no longer depend on the order of resolution
+    and the argument types of Rust calls.
+
+- **Found by the independent review before this release** (each with a test that fails on the code
+  before the fix):
+  - `check` found nothing when the indexed directory is a subdirectory of the git work tree, or
+    under the user's `diff.noprefix` or `diff.mnemonicPrefix` setting (the same for `impact --diff`,
+    and from a subdirectory for the files changed together in git history and for the edits a
+    shell command made that the hooks follow); and it missed a file renamed only in its letter
+    case when its content was unchanged.
+  - An update handed single paths indexed files git never lists (in a nested repository or a
+    submodule, beyond a symbolic link), and one such path switched the ignore rules off for the
+    rest of the batch; now git is asked which of the new paths it lists, as a full discovery does.
+  - An update also went wrong on a decomposed Unicode name (as macOS's watcher reports it), on a
+    case rename handed over by its new name only, on a directory named like a file (`m.ts/`), on
+    a link in a new directory, on a file grown past the size limit (its importers lost it), on
+    spellings like `./src/` or `src//a.ts`, and on an index reopened and handed paths before any
+    full update.
+  - **On Node.js 26 an update failed** once a file already in the index changed (3.1.1 too: "Value is too large to be
+    represented as a JavaScript number"): after a write to the full-text tables SQLite can report one
+    of FTS5's own rowids, past 2^53, as the last inserted one, and Node 26's `node:sqlite` throws
+    where 22 and 24 round it. Writes now read it as a BigInt. CI runs on Node 26 as well.
+  - A failed first build in the background (the store busy, the disk full) left the server never
+    updating the index again; the next call now builds it again.
+  - Known and not fixed: outside git, an update handed single paths can index a file under a
+    dot-directory or a re-included one under an ignored directory that a full walk skips, until
+    the next sweep; a file staged with `git add` under an output-like directory is indexed at the
+    next sweep, not at once.
+
+### Added
+
+- **`check_changes` sees more of a change left half done.**
+  - Python: a call that passes a keyword the definition no longer takes.
+  - A method that was removed or changed its signature is reported with the supertypes that still
+    declare it and the subtypes that still override it, in files the change did not touch.
+  - A signature that changed without changing its argument count (another result, a parameter
+    renamed) lists its callers in files not touched.
+  - `bench/eval-check.mjs` measures it on real commits applied in part: on the development
+    repositories `check` points into the file a developer had to follow the change to for 61 of 103
+    ripples (40 on 3.1.0; 59 before the second pass), and reports the developer's finished change
+    with problems in 1 of 56 commits (12 on 3.1.0); on the held-out ones, run once with the code frozen, 177 of 288 (159)
+    and 6 of 120 commits (18), and after the second pass 178 of 288 and 2 of 120
+    ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#check-on-changes-left-half-done)).
+- **`rename_symbol` (MCP) and `graph-indexer rename <symbol> <new-name> [--write]`.** Renames a
+  definition where the index binds its uses, as an IDE does: the definition and its overloads, for a method the declarations it
+  overrides and that override it, every reference bound to them with `exact` confidence, and the
+  imports and re-exports that name it. Other definitions of the same name keep theirs; what could
+  not be bound is listed, not edited. Without `apply: true` (`--write` on the command line) it
+  lists the edits.
+  - Run alone on the 17 rename tasks of the agent benchmark, graded by the TypeScript compiler and
+    the Go type checker, it solved 15 at the first run (nestjs 11 of 11, Twenty 4 of 4) and all 17
+    once the Go table-driven tests above were typed; it still solves the 17 with the checks below
+    in place ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#rename-alone-on-the-refactor-tasks)).
+  - Over MCP it is the one tool that is not read-only, and it is declared so (`readOnlyHint:
+    false`, `destructiveHint: true`): a client that asks before running such a tool asks.
+    `graph-indexer serve --read-only` (or `GRAPH_INDEXER_READ_ONLY=1`) starts a server on which
+    it only lists its edits, over MCP and to the CLI queries the server answers on its local
+    socket. The instructions `init` writes for agents name it in one line.
+    Whether an agent uses it, and gains from it, has not been measured in sessions.
+  - It writes every file or none. The index is brought up to date before anything is read from it
+    (with a stale index it had renamed the call of another class's method and reported success);
+    every edit is checked against the file as it is on disk; a file that changed, is read-only,
+    is not a regular file or lies outside the repository stops the write before the first byte;
+    files are written through a temporary one, and a failure half way puts the written ones back.
+    The temporary file has a random name, is created exclusively and never through a link, and a
+    file that is not valid UTF-8 is not rewritten (its other bytes would change).
+  - It refuses instead of changing what the code means: a new name that a supertype or subtype
+    already declares, that another file of the same Go or Java package declares, that is a local
+    or a parameter where a use would be rewritten, that is a builtin or global the file uses
+    (`len`, `console`), that is a reserved word (`_` in Go and Rust), or that would make an
+    exported Go name unexported while other packages use it. A Go method's name is checked against
+    its receiver type, not the package. A Java class its file is named after is not renamed: the
+    file would have to be renamed with it.
+  - A Rust trait's method is renamed with its `fn` in every `impl Trait for X`, from either side.
+  - Uses of the name the index binds to nothing (a function passed as a value, `ns.name` through a
+    namespace import, `T::name` as a method reference) are listed to check by hand, not edited; a
+    member called on some other receiver (`params.get(…)`) is not among them.
+  - It edits what follows from the definition and is no reference of its own: the closing tag of
+    a JSX element, `@name.setter` on a Python property, `export default name` and `export { name }`
+    in the defining file, a Python import continued with a backslash; a shorthand property
+    `{ name }` becomes `{ name: newName }`, so the key other code reads stays.
+
+### Security
+
+- **Node.js 22.23.5+, 24.22.3+ or 26.13.1+** is now required (`engines`): the November 11, 2026
+  Node.js security releases, which fix, among others, CVE-2026-123864 (HTTPS re-entrancy that can
+  expose server memory, TLS private keys included), CVE-2026-126051 (a remotely triggered TLS
+  server crash) and CVE-2026-123828 (an HTTP/2 heap buffer overflow). graph-indexer serves no
+  HTTP or TLS itself, but it runs inside the Node.js the user has installed.
+- In the first cut of `rename_symbol` (never released) the independent review found two holes,
+  fixed before release: a link planted at the temporary file's predictable name made the write go
+  outside the repository, and a server started `--read-only` still wrote for a CLI query sent to
+  its local socket.
+- CodeQL flagged, after the first 3.2.0 commit, a pattern new in this release that took quadratic
+  time (`js/polynomial-redos`): the one that strips Java annotations from a parameter's type, on
+  `@0(` repeated with no `)` (240,000 characters, 8.6 s). Stored signatures are cut to 800
+  characters, so no index could reach it; it is a single linear pass now, identical in output (300,000
+  random strings compared), with a test. The `v3.2.0` tag was moved to the commit that fixes it
+  before 3.2.0 reached npm.
+- graph-indexer has no npm dependencies; GitHub reports no code-scanning, Dependabot or secret
+  alerts, and the CI actions are at their latest release.
+
+### Changed
+
+- **The PHP grammar is tree-sitter-php 0.25.1** (was 0.24.2): asymmetric visibility in constructor
+  promotion, `clone` with arguments and PHP 8.6 partial application are parsed, and two faults of
+  its heredoc scanner are fixed upstream. The symbols and references extracted from Laravel and
+  Symfony (1,104 files) are the same with both. The other grammars are at their latest release,
+  except Scala, whose grammar is publishing fixes daily at the moment and stays at 0.26.2.
+- **Indexes are rebuilt on upgrade** (the index schema and the grammar manifest changed).
+- **The README leads with the benchmarks**: two figures (`assets/benchmarks/`) and a summary of
+  the comparisons with CodeGraph, codebase-memory-mcp, Serena, zvec-grep and grep, and of the agent
+  rounds, including two new ones on 3.2 — Claude Haiku 5.5 (150 runs) and Qwen3.5-9B running on a
+  Mac mini (18 runs), written up with every result in
+  [docs/AGENTIC-BENCHMARK.md](docs/AGENTIC-BENCHMARK.md). The comparison with 2.x moved out of the
+  README; it stays in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-against-graph-indexer-2x).
+
+---
+
+## [3.1.1] — 2026-11-13
+
+A security release. Upgrading is recommended for everyone; nothing else changes. Most of these need a
+repository that was copied together with its `.git` directory (an archive, a shared folder) or that
+commits symbolic links; one needs only a hostile tool call.
+
+### Security
+
+- **git runs nothing the indexed repository's config names, on every call.** Two git calls bypassed
+  the hardening added in 3.0.1, so a repository with `core.fsmonitor` set in its `.git/config` ran
+  that command: the post-tool hook's `git status` (after every shell command the agent ran) and the
+  `models` view's `git ls-files`. Every git call now goes through one hardened function.
+- **Filter and diff drivers named with `=` are switched off too.** git splits a `-c` argument at the
+  first `=`, so the override for a driver named `x=y` set another key and left its clean filter or
+  textconv command on, running it from `check_changes`, `change_impact` and the hook. The overrides
+  now go through git's environment (`GIT_CONFIG_COUNT`), which holds any name; a git older than 2.31
+  is not run at all on such a repository. git no longer descends into submodules, whose own config
+  the overrides do not cover.
+- **`.git/` is not served under another letter case.** On a case-insensitive file system (macOS,
+  Windows) `read_code ".GIT/config"` read `.git/config`, which can hold credentials in remote URLs.
+- **Nothing is written through links committed inside `.graph-indexer/`.** A repository that
+  shipped `.graph-indexer/index.db-wal` or `resident.started` as a link to `~/.zshrc` had that file
+  overwritten. Links inside the directory are now removed before anything is written, and an index
+  committed to the repository is not opened (the database also runs in SQLite's defensive mode with
+  `trusted_schema` off).
+- **Files under a linked directory stay out.** A tracked `link/secret.ts`, where `link` points
+  outside the repository, was indexed and served, because only the last component of a path was
+  checked. Every component is now resolved, and devices and FIFOs are skipped instead of read.
+- **`Cargo.toml`, `svelte.config.*`, `pom.xml`, `build.gradle`, `.gitignore`, Prisma schemas and
+  migrations are read only as small regular files inside the repository**, like `package.json` and
+  `tsconfig.json` already were: a `Cargo.toml` linked to `/dev/zero` grew the indexer past 5 GB, and a
+  `schema.prisma` linked to a file elsewhere was read and shown.
+- **`find_files` stops a glob that backtracks catastrophically** (`*a*a*a*a*a*a*a*a*b`: 97 s on one
+  file name) after 5 s, as `search_text` does for regular expressions.
+- **`.gitignore` patterns are matched without backtracking** (repositories without git), and
+  `search_text` annotates its matches in linear time and keeps at most 50,000 of them: 10,000 matches
+  in one file took 14 s, now about 1 s.
+- **Tool arguments are held to their schema's bounds** (`depth`, `limit`, list lengths) whatever
+  the MCP client sends.
+- **Windows: nothing named `git`, `npx` or `graph-indexer` is run from the repository.** A bare
+  command is looked up in the working directory first there, so a committed `git.exe` or `npx.cmd`
+  ran. git is looked up on PATH only; the Claude Code and OpenCode plugins start npx from the home
+  directory; `init` writes npx's absolute path; and `init` no longer takes a `graph-indexer` found
+  through a relative or `node_modules/.bin` PATH entry.
+- **Windows: another user cannot answer for the resident.** The named pipe's name now carries a
+  random id kept in `.graph-indexer/`, so it cannot be created first by someone who only knows the
+  repository's path.
+- `SECURITY.md` now states the one network access there is (the opt-in, hash-checked
+  `semantic install`) and lists every file read outside the index.
+
+---
+
+## [3.1.0] — 2026-11-08
+
+### Added
+
+- **Several queries in one call.**
+  - `search_code` and `explore` take `queries: [...]` (up to 6) besides `query`, and the CLI takes
+    `--or` once per extra query.
+  - The results of each query are fused by reciprocal rank (k = 60), so an agent that does not know
+    which of three names the code uses asks once instead of three times.
+- **Documentation is indexed.**
+  - Each Markdown heading (`.md`, `.mdx`, `.markdown`) is a `section` definition, named by its heading
+    path (`Guide › Install`) and spanning to the next heading of the same or a higher level.
+    `read_code` reads a section by its name.
+  - Sections are kept in an index of their own and are searched only when the query asks for docs,
+    design, the reason for something or a guide (or with `docs: true`). Code queries never see them:
+    symbol search MRR@10 0.761 against 0.763 before, localization unchanged (file Acc@1 0.550).
+  - `check_changes` and the hooks still report on code files only.
+- **Optional semantic search (opt-in).**
+  - `graph-indexer semantic install` downloads a static code embedding model
+    (minishlab/potion-code-16M-v2, MIT, 32 MB, pinned revision, SHA-256 checked) into
+    `~/.cache/graph-indexer/models`. With `GRAPH_INDEXER_SEMANTIC=1` search adds a fourth channel,
+    by meaning, to the name, concept and file channels.
+  - It runs in plain JavaScript, with no native code and no network after the install. Vectors are
+    stored in the index as int8 and computed lazily, file by file, so an edit re-embeds only that file.
+  - It is off by default because it does not help everywhere. Over the 377 search queries, top-5
+    success rises from 0.841 to 0.859, and from 0.674 to 0.728 on queries written in words. On
+    localizing 169 real commits it costs a little: file Acc@1 0.533–0.538 against 0.550 at the chosen
+    weights, 0.485 at twice and four times them. So the default stays lexical and graph-based.
+  - [docs/BENCHMARKS.md](docs/BENCHMARKS.md#3-symbol-search).
+- **`explore` reads issues.**
+  - When the query reads like an issue (a long text, code spans or blocks), definitions are ranked
+    by where the issue's names meet (`src/query/issue.mjs`).
+  - Names are matched by their words, so `DATE_DIFF`, `DateDiff` and `_date_diff_sql` are one
+    term, and title terms weigh more.
+  - A word in capitals that only names an entry of a table with 100 or more members (a token enum)
+    is no longer looked up as a definition.
+  - Offline, over 50 fresh issues ([`bench/agentic/localize.mjs`](bench/agentic/localize.mjs)):
+    explore shows the code the fix changes in 25 issues instead of 12, given either the issue or the
+    one-line keyword query agents write.
+  - In real sessions this did not make fixing issues cheaper: cost 1.12 (1.01–1.25) and 1.03
+    (0.96–1.12) of Claude Code alone in the pilots `issue1p` and `issue2`.
+  - `init`'s instructions now suggest the issue's names and terms as the query.
+  - [docs/AGENTIC-BENCHMARK.md](docs/AGENTIC-BENCHMARK.md#issues-as-written-explore-offline-and-in-real-sessions-issue1p-issue2-47-tasks-94-runs).
+- **`check_changes` with `by_name: true` lists, apart, the test files that name a changed module in
+  a string**, such as `transpile(sql, write="presto")` for `generators/presto.py`. They reach the
+  change through a dialect, plugin or backend lookup that no reference shows. It is off by default.
+  - Over 50 fresh issues, adding them takes the existing test files the gold fix affects from 11
+    of 15 detected to 14 of 15, and the developer's test files from 86 % to 94 %.
+  - The share of test files avoided falls from 88.5 % to 68.8 %.
+  - The gain came from sqlglot, where the rule was found. On SymPy, measured afterwards, it found
+    nothing more (1 of 2 affected files either way), so it stays opt-in. Neither setting reaches
+    the goal of 99 % of affected files.
+  - Measured with `localize.mjs select`, which runs the whole suite with and without the gold fix,
+    the way NameRTS measures test selection.
+- **B5, silent errors** (`bench/agentic/mine-b5.mjs`): tasks from real commits whose partial fix,
+  the changed definition without the updates its existing users needed, breaks tests elsewhere.
+  - The criterion was fixed before mining ([PLAN-IDE-AGENTE §4](docs/PLAN-IDE-AGENTE.md)).
+  - `validate-fresh` checks that RIPPLE passes with the real fix and fails with the partial one.
+  - 17 tasks with reviewed statements, from 8 repositories: sqlglot 6, haystack 3, sympy 2,
+    sqlalchemy 2, mypy 2, scrapy 1, xarray 1. The goal is 30.
+  - A test of RIPPLE that does not run with the partial fix (its module, a conftest or an import
+    no longer loads, or its file never finishes) now makes the task loud, as rule 3 says; the
+    miner used to count it as broken. `mine-b5.mjs --recheck` applied the rule again to every kept
+    task and withdrew 8, six of them already stated. A test missing while its file ran cleanly
+    does not exist without the rest of the fix and is dropped from RIPPLE instead.
+  - The miner stops when a repository has no virtualenv and `GI_PYTHON` is unset, and the test
+    runner takes pytest from `GI_PYTHON` when `GI_PYTEST` is unset. Without them every file
+    "crashed" under the system Python and read as loud.
+  - Test runs remove the result files that runs killed on their timeout left behind.
+  - A first pilot (Sonnet 5.5 against Haiku 5.5, 6 B5 tasks with 6 questions and 4 refactors,
+    128 runs; [AGENTIC-BENCHMARK](docs/AGENTIC-BENCHMARK.md)) found no silent error in either model
+    or arm: RIPPLE passed in all 48 B5 runs, so these tasks cannot show the B5 target. Haiku cost
+    about an eighth of Sonnet and solved the same; graph-indexer cost 1.22 (1.03–1.35) of no index
+    on B5 with Haiku and 1.00 with Sonnet.
+- **Bench: the repositories' code runs sandboxed.** Tests at mining, measuring and grading run
+  under `bench/agentic/sandbox.sb` (`sandboxed()` in `lib.mjs`):
+  - no network beyond localhost;
+  - no writes outside the checkout and temporary directories;
+  - no reads of credentials;
+  - it fails closed.
+- **Bench: test runs share the machine.** Parallel runs use only idle cores (`fairJobs`), and the
+  rule that drops slow tests uses CPU time instead of the wall clock.
+- **[docs/PLAN-IDE-AGENTE.md](docs/PLAN-IDE-AGENTE.md)**, the active plan: graph-indexer as the
+  agent's IDE and memory (exact references, the impact of an edit, verification), with B3 as a
+  no-regression check and a new bench of silent errors (B5).
+
+- **The arena's session axis** (`bench/agentic/competitors.mjs`, arms `cc+codegraph`, `cc+cbm`,
+  `cc+serena`, `cc+serena-prompt`): Claude Code sessions with CodeGraph 1.6.2,
+  codebase-memory-mcp 0.11.0 or Serena 1.7.0, each installed by its own installer or guide, next
+  to graph-indexer and to no tool. `session-round.mjs --in-repo` runs sessions in the repository
+  with the task as the prompt and the installed files committed first. `cleanup.mjs` frees a
+  graded round's worktrees and checkouts, and `session-round` runs it at the end. New
+  compiler-verified question set `qa-nestjs-r7`. Result (`arena1`, 170 runs, Sonnet 5.5): graph-indexer is the
+  only tool the agent called and the only arm that answered all 11 questions. Its cost against
+  CodeGraph was 0.65 / 0.74 / 0.87 (questions / refactors / issues), against codebase-memory-mcp
+  0.79 / 0.91 / 0.96, and against Serena 0.87 / 0.93 / 1.12. It loses to Serena on issues, where
+  Serena's system prompt, not its tools, carries the gain (control `arena1b`, 45 runs).
+  [docs/AGENTIC-BENCHMARK.md](docs/AGENTIC-BENCHMARK.md#against-other-tools-in-real-sessions-arena1-34-tasks-170-runs).
+
+- **`explore`**: one call that opens a task. For a question, bug or feature in words and/or named
+  symbols it returns the most relevant definitions with their code (line numbers kept for
+  editing), their direct callers, overrides and subclasses, one shared card of where the names
+  that code uses are defined, and the tests that reach it with the command to run them — inside
+  `max_tokens` (default 2,000), naming what it left out. It composes the existing engine (search,
+  references, method families, tests) and loads up front alongside `find_references`. CLI:
+  `graph-indexer explore <task in words> [--symbols a,b] [--path P] [--max-tokens N]`. Not yet
+  measured in agent sessions ([docs/PLAN-REFERENCIA.md](docs/PLAN-REFERENCIA.md) §1.1–1.2).
+- **`init` ends with an answer about your repository** (`graph-indexer demo`): it builds the index
+  and picks a method that shares its name with other definitions, then shows what `grep -w` returns
+  for that name next to the calls the index binds to that one definition — on nestjs,
+  `NestApplicationContext.get`: 4,238 grep lines in 300 files against 129 calls in 67 files.
+  `--no-demo` skips it.
+- **HTTP routes and their handlers** (`graph-indexer routes [path | METHOD /path]`), the edge no
+  compiler sees: FastAPI and Flask decorators (with `APIRouter(prefix=…)` / `Blueprint(url_prefix=…)`
+  prefixes), NestJS controllers, Spring mappings (with the class's `@RequestMapping`), Express /
+  Fastify / Koa / Hono and Gin / Echo / chi / net/http registrations, whose handler argument is
+  bound through the index. Route parameters match in any syntax (`{id}`, `:id`, `<int:id>`).
+  `explore` follows a route in its question — "what happens on POST /owners/42/edit" — to the handler
+  and says the framework calls it.
+- **`graph-indexer report`**: a summary to paste into an issue — versions, index size, the share of
+  calls bound and exact per language, warm latencies — with no paths, names or code. A "wrong
+  answer" issue template asks for it and for the command that reproduces the problem.
+
+- **The arena** (`bench/arena/`): any code-intelligence tool with an MCP server is scored against
+  the same compiler and type-checker oracles and samples as graph-indexer (`eval-graph.mjs` and
+  `eval-graph-python.mjs` take `--systems`), with its answer size, plus cold index time and size
+  (`arena.mjs speed`). Tools are declared in a JSON file written from what their servers expose;
+  graph-indexer's own server entered that way matches its native scores within 0.007.
+  First results with CodeGraph 1.6.2 and codebase-memory-mcp 0.11.0 (`bench/arena/systems.json`):
+  on nestjs (TypeScript oracle) precision / recall 0.993 / 0.886 against 0.743 / 0.755 and
+  0.559 / 0.263; on fastapi (pyright) 0.997 / 0.826 against 0.652 / 0.363 and 0.929 / 0.571; cold
+  index 1.9 s against 3.0 s and 11.8 s on nestjs. graph-indexer's answers are the largest (310
+  tokens median against 80 and 96). Answers that name declarations instead of lines are read
+  as an agent reads them (the declaration's lines that contain the name as code).
+
+- **Rust checked against rust-analyzer** (`bench/eval-graph-rust.mjs`) on serde_json, ripgrep and
+  tokio, and fixed where it disagreed: calls inside macro arguments and items inside item macros
+  (`tri!(…)`, `assert_eq!(…)`, `cfg_rt! { … }`), the crates of a workspace used by name, modules in
+  the 2018 layout, `use a::b::module`, and paths walked module by module (`crate::T::new()`,
+  `super::f()`, `Enum::Variant`, `de::Trait`). On the same samples precision / recall went from
+  0.895 / 0.523 to 0.955 / 0.841 (serde_json), 0.914 / 0.555 to 0.941 / 0.768 (ripgrep) and
+  0.887 / 0.389 to 0.930 / 0.582 (tokio). Rust moves to the verified level. Every other oracle
+  (TypeScript, six Python, three Go, three Java repositories) gives the same scores as before.
+
+- **Python: three fixes found on flask and click.** An absolute import resolves only from an
+  import root (`import json` inside `flask/json/` is the standard library, not that package);
+  `import a.b` also binds `a`; names inside the subscripts of qualified generics
+  (`t.Optional[Command]`, `t.Callable[[Ctx], "Group"]`) are type references. click's recall
+  against pyright goes from 0.888 to 0.980, flask's from 0.909 to 0.929; no repository loses.
+
+- **Dependency injection (NestJS)**: what an `@Inject(TOKEN)` receives — the `provide: TOKEN,
+  useClass | useExisting | useFactory | useValue` or `ClientsModule` registration — is shown by
+  `find_references` (on the provider: where it is injected; on the token: who provides it) and
+  `explore` ("receives by injection"), and `graph-indexer inject [name]` lists every token. Checked
+  by hand on Twenty and nestjs: 45 provider claims for 40 injection points, none wrong; one
+  provider computed at run time is not found.
+
+- **Dependency injection (Spring)**: the bean an `@Autowired` / `@Inject` / `@Resource` field,
+  a component's constructor, a `@Bean` method's parameter or a Lombok `@RequiredArgsConstructor`
+  field receives — chosen by `@Qualifier`, `@Primary` and name as Spring does, within the
+  application the class belongs to (read from `pom.xml` / `build.gradle`); Feign clients, Spring
+  Data repositories and MyBatis mappers are named as proxies generated at run time. Shown by
+  `find_references` (on a bean: where it is injected, or where another bean wins; on an interface:
+  which bean fills each point), `explore` ("receives by injection") and `graph-indexer inject`.
+  Checked by an independent reading on spring-petclinic, piggymetrics, jhipster-sample-app and
+  mall: 312 injection points; the first reading found 3 wrong claims and 1 missed point, all fixed
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#dependency-injection-spring)).
+
+- **Vue and Svelte components.** `.vue` and `.svelte` files are indexed: the `<script>` as
+  TypeScript, and each template tag of a component the script imports (`<UserCard>`,
+  `<user-card>`) as a use of that component, so `find_references` on a component lists where it is
+  rendered. SvelteKit's `$lib` / `kit.alias` and `package.json` `imports` (`#/*`) resolve. On
+  open-webui 3,602 of 3,604 such tags are bound, every one to the file imported; on vue-vben-admin
+  1,178 of 1,179, the 207 direct imports all to the file imported and 80 of 80 sampled through
+  barrels and workspace packages correct
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#components-in-vue-and-svelte-templates)).
+
+- **ORM models: tables, migrations, Prisma's client.** Prisma `model` blocks, Django models,
+  SQLAlchemy / SQLModel tables and TypeORM entities, each with the table its ORM gives it, the
+  migration statements that name that table (SQL, Alembic `op.*`, TypeORM `queryRunner`, Django
+  operations and data migrations) and, for Prisma, the client calls that use the model
+  (`prisma.envelope.findFirst(…)`, typed only by the generated client). `find_references` on a
+  model (or a Prisma model's name) and `explore` show them; `graph-indexer models [name]` lists
+  them. Checked by an independent reading on documenso, full-stack-fastapi-template,
+  django-oscar and twenty: of 2,671 migration statements and 1,073 client calls claimed, none
+  wrong; the models and statements it found missing were added
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#orm-models-their-migrations-and-prismas-client)).
+
+### Changed
+
+- **Kotlin grammar built from `fwcd/tree-sitter-kotlin` d6af96d** (2026-10-31; still no release
+  after 0.3.8), with the procedure of 3.0.2, whose build of 5b7b9b7 was first reproduced byte for
+  byte. It reads Kotlin 2.x syntax that left ERROR regions before: guard conditions in `when`
+  (`is X if cond ->`), `..<`, `$$` strings, context parameters, binary literals, `suspend {}`
+  lambdas. On 3,147 files of okhttp, kotlinx.coroutines, nowinandroid, Exposed and the android
+  fixture, files with an unreadable region go from 107 to 2 (both templates with
+  `{{packageName}}`), symbols from 43,306 to 43,629 and references from 306,426 to 307,084. 334
+  members that error recovery had cut out of their class are back in it; the only 2 symbols that
+  disappear were local `val`s taken for properties after a parse error.
+- **Full and large updates parse on several threads.** Extraction (tree-sitter parse and queries)
+  runs in a pool of worker threads while the main thread writes earlier batches to SQLite; a file
+  the pool fails on is parsed again inline. The index written is identical (checked on nestjs:
+  symbols, references and imports). A full nestjs index on 4 CPUs: 3.3–3.8 s instead of 4.5–4.7 s.
+  Updates of fewer than 48 files parse inline as before; `GRAPH_INDEXER_WORKERS` sets the number of
+  threads (0 turns the pool off).
+
+### Fixed
+
+*What #5 showed for Kotlin, made general: answers no longer present what the index could not see as seen.*
+
+- **A qualified name whose owner declares nothing of that name is reported, not replaced.**
+  `refs RefreshPort.execute` used to answer with the uses of another type's `execute` (#5's
+  `OtherPort.execute`) under a "matches 2 definitions" note, and could add "Complete". It now says
+  that nothing indexed as `RefreshPort` declares `execute`, lists the definitions of that name, and
+  names the lines where `RefreshPort` appears in code the parser could not read. A qualifier that
+  names the file or a directory (`utils.helper`, `pkg.mod.func`) still finds the top-level definition.
+- **A call on a receiver declared as a type the index lacks is no longer bound by name.** A
+  parameter typed with a library type (`p: Admin` from kafkajs) or with a type in a file the parser
+  could not read was bound to the only member of that name in the repository, as "likely". The call
+  now stays unbound and shows under "Possibly missed" when its file mentions the type. Checked
+  against the TypeScript compiler: of the 207 bindings this removes in nestjs and Twenty, none was
+  correct (26 bound DOM methods to repository code, such as `TextDecoder.decode` to
+  `JwtWrapperService.decode`; the other 181 were calls into libraries). Type parameters and wrappers (`T`, `InstanceType<typeof X>`) keep the old fallback. The
+  compiler oracles (nestjs, Twenty, gin, spring-petclinic) give the same precision and recall.
+- **"Complete" is limited to what the parser read.** `find_references` and `call_graph` say
+  "Complete in the files the parser read" and list the lines where the name occurs in code the
+  parser could not read (an ERROR region, give or take a line), where a use can be missing or
+  bound to another definition.
+- **The index records which lines the parser could not read**, not just whether a file had an
+  error, and no longer counts a token the parser inserted to keep the structure (a TSX
+  `` styled.div<Props>`…` ``, which flagged 370 files of Twenty, loses nothing). Indexes are rebuilt.
+- **Python 3.15 lazy imports** (`lazy import x`, `lazy from m import y`, PEP 810) are read as
+  imports; tree-sitter-python does not know the soft keyword yet.
+- **The `init --hooks` test** no longer depends on graph-indexer being installed globally on the
+  machine that runs it.
+- **Rust: methods belong to the impl of the type their file sees.** A workspace can have several
+  types of one name (ripgrep has four `RegexMatcher`s, one per crate); the methods of every
+  `impl RegexMatcher` were members of all four, so `RegexMatcher::new` in the printer crate bound
+  to the test helper's. An impl's owner is now the type its own file resolves under that name, or
+  one of the same Cargo package. ripgrep's `RegexMatcher::new` goes from 0 of 96 uses to all 96.
+- **Rust: `impl Trait for &'a mut T`** made the methods' owner the text `&'a mut T`, so `self`
+  inside them had no type (serde_json's whole `Deserializer`).
+- **Rust: a bare name is never a method.** A parameter or local `path` passed as an argument was
+  bound to a method `path` declared in an `impl` block of the same file; a macro (`suffix!`) to a
+  method through `use super::*`. Methods with a receiver are no longer items of their module (Rust
+  and Go).
+- **Rust: 2018 module paths.** `mod runtime; pub use runtime::Runtime;` names the child module,
+  not an external crate, so `use tokio::runtime::Runtime` resolved to nothing in tokio's own tests.
+- **Rust: types the index did not follow**:
+  - tuples: `let (tx, rx) = channel()` with `-> (Sender<T>, Receiver<T>)`, `for (i, x) in
+    xs.iter().enumerate()`, and the fields of a tuple struct (`self.0`);
+  - wrappers built in place: `Arc::new(x)`, `Box::pin(f)`, `Pin::new(&mut x)`, `Rc::clone(&x)`;
+  - a crate's own `Mutex`, `RwLock` or `Semaphore` is that type, not a transparent wrapper;
+  - type parameters stand for their bound: `fn f<R: Read>(r: &mut R)`, `R::decode(r)`, a field
+    `formatter: F` in `impl<W, F: Formatter>`, `where` clauses;
+  - patterns: `Value::Object(map) =>` and `if let Self::Number(n) = …` bind the variant's field,
+    `other =>` the matched value, `if let Some(x)` / `Ok(x)` the wrapped value;
+  - `Self::new()`, and sequential shadowing (`let x = a; let x = x.to_map();`) with block,
+    match-arm and `if let` scopes, so a name rebound elsewhere in the function no longer erases
+    both types;
+  - `clone()`, `unwrap()`, `get_mut()`, `upgrade()` and the like keep the value only when its own
+    type has no method of that name (tokio's `Weak::upgrade` returns a sender);
+  - longer path calls (`grep::regex::RegexMatcherBuilder::new()`) and associated types
+    (`type Value = …;` inside an impl is not the crate's `Value`).
+- **Rust: calls through traits.** tokio recall 0.799 → 0.838, serde_json 0.925 → 0.947, precision
+  up on both (docs/BENCHMARKS.md, third round):
+  - a type parameter with several bounds (`W: AsyncWrite + AsyncSeek`, `where` clauses, `impl A +
+    B`, `dyn A + B`) has the methods of each, not only the first trait's: tokio's
+    `AsyncSeek::poll_complete` goes from 0 of 19 uses to 17. Also through a field typed by the
+    parameter, a method returning it, and pin-project's `self.project()`;
+  - trait-path calls (`SerializeSeq::serialize_element(self, v)`, `Debug::fmt(n, f)`, `<T as
+    Trait>::m(x)`) reach the impl of that trait for the first argument's type. Methods record the
+    trait of their impl block (shown as "implements"), so `Debug::fmt` and `Display::fmt` of one
+    type are two methods;
+  - the uses of a trait's method include the calls of its implementations, as rust-analyzer counts
+    them;
+  - methods of one name in impls of different types (`Cursor<Vec<u8>>`, `Cursor<&mut [u8]>`) or
+    traits are no longer merged as redeclarations, `self.m()` reaches the `m` of its own impl block,
+    and a call on a value prefers the impl for the value over the one for `&T`;
+  - a blanket impl (`impl<M: Matcher> Matcher for &M`, `… for Box<M>`) belongs to the trait, and
+    `f32::to_bits(self)` inside `impl Float for f32` is the primitive's method, not recursion.
+- **Java: overloads of one arity bind by argument types.** Calls record the types their arguments
+  show (literals, typed locals and fields, `new`, casts, array elements, `"a" + x`), and among
+  overloads taking that many arguments the resolver keeps those the types fit, exact matches
+  before widening and boxing: `append('-')` is `append(char)`, not `append(String)`.
+- **Java: a single-type import from a library package** (`import java.io.UncheckedIOException;`)
+  is the library's type, not a same-name class elsewhere in the repository.
+- **Java: `Outer.this.m()`**, `new Node(…)` inside `Node` (the class, not its constructor), and
+  nested types named through their outer one (`Token.TokenType.EOF`, `Map.Kind.valueOf(…)`).
+- **Go: constants and variables declared with a type** (`ByCid SortOpt = "cid"`) carry it, so a
+  local assigned one (`s := ByCid; s.IsValid()`) is typed.
+- **Python: names inside tuples and sets** (`(InvalidSchema, "x")` in a parametrize list) are uses.
+- **Bench: `eval-graph-rust.mjs` reads inactive code from rust-analyzer 1.9x**, which reports it through
+  pull diagnostics and as `inactive_code`: with 1.99 the oracle saw no inactive line, so uses in
+  `#[cfg]`-disabled files and items counted against graph-indexer (tokio: 20,195 inactive lines).
+- **Indexing no longer overflows the stack on a field assigned an element of itself**
+  (`self.impl = self.impl[0]`, in SQLAlchemy's `test/perf`): each lookup added one element access
+  to the type, without end, and the whole index failed. A type now stacks at most 8 element
+  accesses. The four reference oracles give identical results.
+- **Names built into regular expressions are escaped in full** (`src/util/regex.mjs`), not only
+  their `$`; the location query `file.ext:name` no longer backtracks polynomially on long input.
+  Identifiers are matched as before: the four reference oracles give identical results.
+- **`check` no longer says "overridden, so not reached" of a subclass whose own version uses the
+  changed one.** Examples are `TRANSFORMS = {**MySQLGenerator.TRANSFORMS, …}` and `super().m()`.
+  - Such subclasses, and their subclasses, are now listed as running the changed code, with their
+    tests.
+  - `change_impact` and the symbol facts count them too.
+  - On sqlglot-1a782c55, `check` had missed `test_singlestore.py`, which the fix breaks.
+- **`check` no longer flags calls to a Python `@classmethod`** as not fitting ("takes 2 arguments"):
+  its `cls` was counted because a classmethod is marked static. On the 50 gold fixes of the fresh
+  issues it now reports no problems.
+- **Bench:** sqlglot's test hint gave `unittest discover tests`, which fails to import the suite;
+  it now gives `discover -s tests -t .`.
+
+- **Hooks follow work done in the shell.** On Sonnet 5.5 the B3 sessions read files with
+  chained `cd repo; sed -n a,bp f; sed -n …` commands and edited them with Python heredocs and
+  `sed -i`; the post-tool hook recognised only a single read after `cd DIR &&`, and checked edits
+  only after the edit tool. It now splits a shell line into its commands (outside quotes and
+  heredoc bodies, paths resolved against a `cd`) and resolves every read in it, and after any
+  other shell command runs the edit checker on the source files that command changed (working-tree
+  files whose modification time moved). Replaying the b3h3 pilot's `cc+gi+hooks` runs: context on
+  50 of 191 calls instead of 33. Measured in sessions (b3h4, 15 issues, Sonnet 5.5): the hooks
+  named 256 definitions and followed shell edits in 14 of 15 sessions, the agent still never
+  called graph-indexer, and the arm cost 1.07 (1.01–1.12) of working without it — a loss.
+
+- **TypeScript default exports.** `export { default as X } from './x'` now follows to x's default
+  export; an anonymous `export default function () {}` counts as exported; a default import binds
+  to the module's own definition or default export before anything the module itself imports
+  under the importer's name. Found on vue-vben-admin; the TypeScript, Python, Go and Java oracles
+  give the same scores as before.
+
+- **Claude Code 2.1.296 saw no graph-indexer tools.** It speaks MCP 2026-07-28, where every result
+  states `resultType: "complete"`; graph-indexer's results did not, so the server connected, its
+  instructions arrived, and `tools/list` was ignored — no tool, not even a deferred one. Results of
+  that protocol version now carry it (checked in a real session: the nine tools are listed and
+  `explore` answers). With it, the per-tool `anthropic/alwaysLoad` mark works again: `explore` and
+  `find_references` load up front (about 1,100 tokens with the instructions, against 3,000 for
+  marking the whole server).
+
+- **Python references, measured against pyright** on six repositories
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md), `bench/eval-graph-python.mjs`): recall rises on all six
+  (httpx 0.832 → 0.946, rich 0.867 → 0.971, fastapi 0.986 → 0.998) and precision on five (httpx
+  0.910 → 0.998). `from pkg import submodule; submodule.X` no longer finds what `pkg/__init__.py`
+  re-exports as X; names re-exported from an uninstalled package are external instead of bound to a
+  same-name definition; untyped parameters and other locals shadow repository names; functions
+  nested in a function are no longer reached from outside it; `return name`, `A | B` unions,
+  `except` clauses, dictionary keys, generic arguments, `__all__`, `TypeVar(bound=…)`, `Class.attr`
+  and submodule chains are uses; `self.x` under a base class's property `x` is that property.
+  TypeScript (nestjs) and Java (spring-petclinic) are unchanged or better.
+- **References in JavaScript/TypeScript modules**: a value read the extractor left unscoped (a
+  lambda parameter, a block-scoped `const`) was bound by name, at 0.6 confidence, to a top-level
+  name of another module (`cases.filter(c => …)` → `export const c` elsewhere). An ES module sees
+  another module's names only through an import, so such reads no longer bind across modules.
+  Reference accuracy on nestjs against the TypeScript compiler is unchanged (dispatch oracle,
+  399 symbols: precision 0.998, recall 0.937).
+- **Agent benchmark, mined Python issues (B3).** Sessions ran tests with the system Python
+  (no pytest) while grading used a virtualenv: they now get the grading virtualenv first on their
+  `PATH`, and the preflight checks it inside a session. `unittest` outcomes are recorded by a result
+  object instead of read from verbose text, which missed tests whose subtests fail. Mining puts SQL
+  fixtures in the hidden tests (and runs the modules that read them), runs each state twice to drop
+  flaky tests, and `validate-fresh.mjs` checks every task through the grader (base fails, the real
+  fix solves it three times). The fourth round's 11 tasks pass it unchanged.
+- **"Defined elsewhere" card**: an unbound call no longer matches a constant or variable by name
+  (`Math.max(…)` listed a `const max` from another file).
+
+---
+
+## [3.0.2] — 2026-11-08
+
+Kotlin `fun interface` support, contributed by [@jhernandez-movicoders](https://github.com/jhernandez-movicoders)
+([#5](https://github.com/MaquinaTech/graph-indexer/issues/5), [#6](https://github.com/MaquinaTech/graph-indexer/pull/6)),
+and a Claude Code plugin that meets the plugin directory policy.
+
 ### Fixed
 
 - **Kotlin `fun interface`** ([#5](https://github.com/MaquinaTech/graph-indexer/issues/5)). The vendored grammar
@@ -21,6 +848,73 @@ All notable changes to graph-indexer are documented here. Dates are in YYYY-MM-D
   - No file loses a symbol. The one with one fewer had a local `val` taken for a property after a parse error
     that the new grammar no longer makes.
   - The grammar manifest is part of the index fingerprint, so existing indexes are rebuilt.
+
+### Changed
+
+- **The Claude Code plugin listed in the plugin directory is Markdown and JSON only.** The directory
+  accepts command hooks, local MCP servers and scripts only from verified organizations, so
+  `integrations/claude-code` now holds the `code-structure` sub-agent (with the `name` and `description`
+  frontmatter keys only), a `setup` skill that tells Claude how to connect the MCP server
+  (`claude mcp add graph-indexer -- npx -y --prefix / graph-indexer@3.0.2 serve`, with the user's
+  consent) and the manifest.
+- **The full plugin (MCP server, hooks, sub-agent) moved to `integrations/claude-code-local`** for manual
+  installs; `init --hooks` gives the same result without a plugin. Its launchers are pinned to the exact
+  release: the hook client ran `graph-indexer@3`, a range, and now runs `graph-indexer@3.0.2`. A test
+  keeps every pin equal to `package.json`.
+
+---
+
+## [3.0.1] — 2026-10-23
+
+A security release. Upgrading is recommended for everyone; nothing else changes.
+
+### Security
+
+- **Node.js 22.23.4+, 24.22.1+ or 26.12.1+** is now required (`engines`). These are the October
+  2026 Node.js security releases, which fix CVE-2026-111497 (out-of-bounds write in the Brotli
+  decoder, remote code execution) and nine other vulnerabilities in TLS, DNS, HTTP keep-alive,
+  `crypto.randomUUID()` and the Permission Model. graph-indexer does not decompress Brotli itself,
+  but it runs inside the Node.js process the user has installed.
+- **npx no longer runs a copy of graph-indexer from the repository.** Started from a repository
+  that ships `node_modules/graph-indexer` (3.x) with its `.bin` entry, `npx -y graph-indexer@3`
+  ran that code instead of the published package: the Claude Code plugin's hooks and MCP server,
+  the OpenCode / Kilo Code plugin and the configurations written by `init` did, on opening the
+  repository. Every npx command now passes `--prefix` so only the published package runs. Re-run
+  `npx -y --prefix / graph-indexer@3 init` to rewrite existing configurations.
+- **`check_changes` refuses a `base` that git would read as an option.** `base: "--output=<file>"`
+  made `git diff` create or truncate any file the user can write. A revision must not start with
+  `-` or contain whitespace.
+- **`read_code` reads only files inside the repository.** `../../etc/hosts` and a tracked symbolic
+  link to a file elsewhere were read and served. Paths are now resolved (`..` and links) and must
+  stay under the root; `.git/` and `.graph-indexer/` are not served. `search_text` and
+  `check_changes` skip links out of the repository too.
+- **`search_text` stops a regular expression that backtracks catastrophically** (`(a+)+$`) after
+  5 s and says so, instead of blocking the server and every other request.
+- **The suggested test commands quote every file name** (a test file named `t$(cmd).test.ts`
+  reaches the runner as a name, not as a command substitution), since agents run those commands
+  as they are; test names that are not plain identifiers get no command.
+- **git runs nothing that the indexed repository's own config names**: `core.fsmonitor`, hooks
+  (`core.hooksPath`), signature verification (`log.showSignature`), clean/smudge/process filters,
+  `diff.external` and textconv drivers are switched off on every git call, for repositories copied
+  together with their `.git` directory. Required filters such as Git LFS's no longer fail the diff.
+- **A `.graph-indexer` committed as a symbolic link is refused** instead of having the index (which
+  contains excerpts of the source) written wherever it points. The directory is created with mode
+  0700. The hook clients only talk to a socket, and a socket directory, owned by the user.
+- **Manifests are read only as small regular files inside the repository**: a `tsconfig.json`,
+  `package.json` or `go.mod` linked to `/dev/zero` no longer hangs the indexer.
+- **A file whose syntax makes queries super-linear** (tens of thousands of chained calls) is given
+  up after 15 s instead of stalling the index.
+- **A field assigned an element of itself** (`self.impl = self.impl[0]`) no longer overflows the
+  indexer's stack.
+- **Names are escaped as regular expressions** wherever they are matched in text, not only `$`, and
+  a `file:name` target no longer backtracks polynomially.
+- **`init` does not write through links the repository committed** (`CLAUDE.md` → `~/.zshrc`,
+  `.claude` → `~/.claude`); it stops and names the file.
+- **Per-session hook state** lives in a per-user directory with mode 0700 and is written
+  atomically, so another user of a shared temp directory cannot read it or redirect the write.
+- On Windows, the hook clients quote the arguments they hand to `cmd.exe`.
+
+---
 
 ## [3.0.0] — 2026-09-23
 

@@ -19,8 +19,9 @@ import { spawn } from 'node:child_process';
 
 const PROTOCOL = 1;
 const WIN = process.platform === 'win32';
-// how to start a resident when none answers (rewritten by `init --local` and installed binaries)
-const DAEMON = ['npx', '-y', 'graph-indexer@3', 'daemon'];
+// how to start a resident when none answers (rewritten by `init --local` and installed binaries);
+// --prefix keeps npx from running a graph-indexer that the repository ships in its own node_modules
+const DAEMON = ['npx', '-y', '--prefix', os.homedir(), 'graph-indexer@3', 'daemon'];
 // OpenCode tool ids → the tool names graph-indexer's hook understands
 const TOOLS = { read: 'Read', grep: 'Grep', bash: 'Bash', edit: 'Edit', write: 'Write' };
 
@@ -38,7 +39,14 @@ function findRepoRoot(start) {
 function socketPath(root) {
     const abs = path.resolve(root);
     const hash = crypto.createHash('sha256').update(abs).digest('hex').slice(0, 16);
-    if (WIN) return `\\\\.\\pipe\\graph-indexer-${hash}`;
+    // a pipe name anyone could compute would let another user of the machine create it first and
+    // answer as the resident: the name carries a random id kept in the user's profile
+    if (WIN) {
+        let id = '';
+        // in the user's profile, never in the repository (which could ship a known id)
+        try { id = fs.readFileSync(path.join(process.env.LOCALAPPDATA || os.homedir(), 'graph-indexer', 'pipes', `${hash}.id`), 'utf8').trim(); } catch { /* no resident yet */ }
+        return /^[0-9a-f]{32}$/.test(id) ? `\\\\.\\pipe\\graph-indexer-${hash}-${id}` : null;
+    }
     const inRepo = path.join(abs, '.graph-indexer', 'resident.sock');
     if (Buffer.byteLength(inRepo) <= 100) return inRepo;
     return path.join(os.tmpdir(), `graph-indexer-${process.getuid?.() ?? 'user'}`, `${hash}.sock`);
@@ -46,18 +54,18 @@ function socketPath(root) {
 
 function trusted(file, root) {
     if (WIN) return true;
-    if (!fs.existsSync(file)) return false;
-    const dir = path.dirname(file);
-    if (dir === path.join(path.resolve(root), '.graph-indexer')) return true;
+    const mine = (st) => !process.getuid || st.uid === process.getuid();
     try {
-        const st = fs.lstatSync(dir);
-        return st.isDirectory() && (!process.getuid || st.uid === process.getuid()) && (st.mode & 0o077) === 0;
+        const sock = fs.lstatSync(file), dir = fs.lstatSync(path.dirname(file));
+        const inRepo = path.dirname(file) === path.join(path.resolve(root), '.graph-indexer');
+        // the socket and its directory are ours, not links or listeners planted by the repository or another user
+        return sock.isSocket() && mine(sock) && dir.isDirectory() && mine(dir) && (inRepo || (dir.mode & 0o077) === 0);
     } catch { return false; }
 }
 
 function ask(root, request, totalMs) {
     const file = socketPath(root);
-    if (!trusted(file, root)) return Promise.resolve(null);
+    if (!file || !trusted(file, root)) return Promise.resolve(null);
     return new Promise((resolve) => {
         let done = false, buf = '';
         const sock = net.createConnection(file);
@@ -107,7 +115,12 @@ export const GraphIndexer = async ({ directory, worktree } = {}) => {
                 if (!reply) {
                     if (!started) {
                         started = true;
-                        const child = spawn(DAEMON[0], [...DAEMON.slice(1), '--repo', root], { detached: true, stdio: 'ignore', windowsHide: true, shell: WIN });
+                        // cmd.exe (npx.cmd needs a shell on Windows) would run `&`, `|`… in a path: quote
+                        // every argument, and give up on one that a quote cannot hold
+                        const args = [...DAEMON.slice(1), '--repo', root];
+                        if (WIN && args.some(a => /["%\r\n]/.test(a))) return;
+                        // from the home directory: cmd.exe would look for npx.cmd in the repository first
+                        const child = spawn(DAEMON[0], WIN ? args.map(a => `"${a}"`) : args, { cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: true, shell: WIN });
                         child.on('error', () => { /* optional */ });
                         child.unref();
                     }

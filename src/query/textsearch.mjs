@@ -5,18 +5,39 @@
  * specific symbol (so same-named methods of different classes are told apart), a reference the
  * index could not bind, or text in a comment or string.
  */
+import { unsafeName } from '../util/safe-text.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
+import { withinRoot } from '../util/paths.mjs';
+import { gitListFiles, ownDirectories, underSkippedDir } from '../index/discover.mjs';
 
 const MAX_FILE_BYTES = 1_500_000;
-const SKIP_DIRS = /(^|\/)(node_modules|\.git|\.graph-indexer|dist|build|out|target|coverage|__pycache__|\.venv|venv|\.next|\.nuxt|\.cache|vendor)\//;
+// a caller's pattern gets this much matching time per search (reading files does not count): one
+// with catastrophic backtracking (`(a+)+$`) is stopped instead of blocking the server
+const REGEX_BUDGET_MS = 5000;
+const MAX_KEPT = 50_000;
+const SCAN = new vm.Script(`(() => {
+    if (!re.test(text)) return null;
+    const lines = text.split(/\\r?\\n/), hits = [];
+    for (let i = 0; i < lines.length; i++) if (re.test(lines[i])) hits.push(i);
+    return { lines, hits };
+})()`);
+const GLOB_FILTER = new vm.Script(`paths.filter(p => re.test(onName ? p.slice(p.lastIndexOf('/') + 1) : p))`);
+// text is searched more widely than code is indexed (configuration, scripts, documentation):
+// dependencies, caches and bundles are left out, and what a build writes — the directories of
+// these names that git tracks no source in (src/index/discover.mjs)
+const SKIP_DIRS = new Set(['node_modules', '.git', '.graph-indexer', 'dist', '__pycache__', '.venv', '.next', '.nuxt', '.cache', 'vendor']);
+const OUTPUT_DIRS = new Set(['build', 'out', 'target', 'coverage', 'venv']);
 const EXAMPLE_PATH = /(^|\/)(docs?_src|docs?|examples?|samples?|demos?|tutorials?|benchmarks?|playground)\//i;
 const COMMENT_LINE = /^\s*(\/\/|#(?![!\[])|\*|\/\*|<!--|--\s|;;|%)/;
 
 function listFiles(root) {
-    const r = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 30 });
-    if (r.status === 0) return r.stdout.split('\0').filter(Boolean).filter(p => !SKIP_DIRS.test(p));
+    const listed = gitListFiles(root);
+    if (listed) {
+        const layout = ownDirectories(listed.tracked, OUTPUT_DIRS);
+        return listed.tracked.concat(listed.others).filter(p => !underSkippedDir(p, layout, SKIP_DIRS, OUTPUT_DIRS));
+    }
     const out = [];
     const stack = [''];
     while (stack.length) {
@@ -25,7 +46,7 @@ function listFiles(root) {
         try { entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { continue; }
         for (const e of entries) {
             const p = rel ? `${rel}/${e.name}` : e.name;
-            if (e.isDirectory()) { if (!e.name.startsWith('.') && !SKIP_DIRS.test(p + '/')) stack.push(p); } else if (e.isFile()) out.push(p);
+            if (e.isDirectory()) { if (!e.name.startsWith('.') && !SKIP_DIRS.has(e.name) && !OUTPUT_DIRS.has(e.name)) stack.push(p); } else if (e.isFile() && !unsafeName(p)) out.push(p);
         }
     }
     return out;
@@ -43,7 +64,7 @@ function globSource(glob) {
             i++;
             if (glob[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
         } else if (c === '?') re += '[^/]';
-        else if (c === '[' && glob.indexOf(']', i + 2) > i) { const j = glob.indexOf(']', i + 2); re += glob.slice(i, j + 1).replace(/^\[!/, '[^'); i = j; }
+        else if (c === '[' && glob.indexOf(']', i + 2) > i) { const j = glob.indexOf(']', i + 2); re += '[' + glob.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']'; i = j; }
         else if (c === '{' && glob.indexOf('}', i) > i) { const j = glob.indexOf('}', i); re += `(?:${glob.slice(i + 1, j).split(',').map(escapeRe).join('|')})`; i = j; }
         else re += escapeRe(c);
     }
@@ -60,7 +81,16 @@ export function findFiles(root, pattern, { path: prefix = null } = {}) {
     if (/[*?[{]/.test(pattern)) {
         const onName = !pattern.includes('/');
         const re = new RegExp(onName ? `^${globSource(pattern)}$` : `(^|/)${globSource(pattern.replace(/^\.?\//, ''))}$`);
-        test = (p) => re.test(onName ? p.slice(p.lastIndexOf('/') + 1) : p);
+        // a glob of many stars (`*a*a*a*a*a*a*b`) backtracks for minutes on one long name: matched
+        // under the same budget as search_text's expressions, so it cannot block the server
+        const paths = listFiles(root).filter(p => !pre || p === pre || p.startsWith(pre + '/'));
+        const ctx = vm.createContext({ re, paths, onName });
+        try {
+            return GLOB_FILTER.runInContext(ctx, { timeout: REGEX_BUDGET_MS }).sort();
+        } catch (e) {
+            if (e.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw e;
+            throw new Error(`The glob took more than ${REGEX_BUDGET_MS / 1000} s to match (too many wildcards?). Use fewer wildcards.`);
+        }
     } else {
         const t = pattern.toLowerCase();
         test = (p) => p.toLowerCase().includes(t);
@@ -98,25 +128,33 @@ export async function textSearch(intel, { pattern, path: prefix = null, literal 
     const indexed = new Map(intel.store.all('SELECT id, path, is_test FROM files').map(f => [f.path, f]));
     const matches = [];
     let total = 0, nfiles = 0;
+    const ctx = vm.createContext({ re, text: '' });
+    let budget = REGEX_BUDGET_MS;
     for (const rel of files) {
         let text;
         try {
+            if (!withinRoot(root, rel)) continue;
             const st = fs.statSync(path.join(root, rel));
             if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
             text = fs.readFileSync(path.join(root, rel), 'utf8');
         } catch { continue; }
-        if (!re.test(text)) continue;
         if (text.indexOf('\0') >= 0 && text.indexOf('\0') < 8000) continue; // binary
-        const lines = text.split(/\r?\n/);
-        let any = false;
-        for (let i = 0; i < lines.length; i++) {
-            if (!re.test(lines[i])) continue;
-            any = true;
-            total++;
-            const f = indexed.get(rel);
-            matches.push({ path: rel, line: i + 1, text: lines[i], fileId: f?.id ?? null, isTest: !!f?.is_test, code: !!f });
+        ctx.text = text;
+        let scan;
+        const t0 = performance.now();
+        try { scan = SCAN.runInContext(ctx, { timeout: Math.max(1, Math.ceil(budget)) }); } catch (e) {
+            if (e.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw e;
+            return { error: `The regular expression took more than ${REGEX_BUDGET_MS / 1000} s (catastrophic backtracking?). Simplify it, or pass literal: true to search for the text as is.` };
         }
-        if (any) nfiles++;
+        budget -= performance.now() - t0;
+        if (!scan?.hits.length) continue;
+        nfiles++;
+        const f = indexed.get(rel);
+        for (const i of scan.hits) {
+            total++;
+            // counted, but kept (and annotated) only up to a bound: memory and time stay bounded
+            if (matches.length < MAX_KEPT) matches.push({ path: rel, line: i + 1, text: scan.lines[i], fileId: f?.id ?? null, isTest: !!f?.is_test, code: !!f });
+        }
     }
     const ident = identifierOf(pattern, literal);
     // annotate: enclosing definition, and what an identifier match refers to
@@ -131,13 +169,22 @@ export async function textSearch(intel, { pattern, path: prefix = null, literal 
             WHERE r.file_id = ? AND r.name = ?`, f.id, ident) : [];
         const refsAt = new Map();
         for (const r of refs) (refsAt.get(r.line) ?? refsAt.set(r.line, []).get(r.line)).push(r);
+        // innermost definition around each matched line, ignoring ones that start on it (inline
+        // classes, the def itself): one sweep over the definitions in start order, writing only the
+        // matched lines, instead of every definition for every match
+        const wanted = new Map(ms.map(m => [m.line, null]));
+        const lines = [...wanted.keys()].sort((a, b) => a - b);
+        for (const s of syms) {
+            let lo = 0, hi = lines.length;
+            while (lo < hi) { const mid = (lo + hi) >> 1; if (lines[mid] <= s.start_line) lo = mid + 1; else hi = mid; }
+            for (let k = lo; k < lines.length && lines[k] <= s.end_line; k++) wanted.set(lines[k], s);
+        }
+        const defAt = new Map();
+        if (summary) for (const s of syms) if (s.name === ident && !defAt.has(s.name_line)) defAt.set(s.name_line, s);
         for (const m of ms) {
-            // innermost definition around the line, ignoring ones that start on it (inline classes, the def itself)
-            let encl = null;
-            for (const s of syms) if (s.start_line < m.line && s.end_line >= m.line && (!encl || s.start_line >= encl.start_line)) encl = s;
-            m.encl = encl?.qname ?? null;
+            m.encl = wanted.get(m.line)?.qname ?? null;
             if (!summary) continue;
-            const def = syms.find(s => s.name === ident && s.name_line === m.line);
+            const def = defAt.get(m.line);
             const rs = refsAt.get(m.line) ?? [];
             if (def) { m.what = 'def'; m.target = def.qname; summary.defs++; continue; }
             const bound = rs.filter(r => r.dst_id != null);
@@ -156,5 +203,5 @@ export async function textSearch(intel, { pattern, path: prefix = null, literal 
         }
     }
     matches.sort((a, b) => rank(a.path, a.isTest) + (a.code ? 0 : 1) - (rank(b.path, b.isTest) + (b.code ? 0 : 1)) || a.path.localeCompare(b.path) || a.line - b.line);
-    return { total, files: nfiles, shown: matches.slice(0, limit), all: matches, summary, truncated: matches.length > limit };
+    return { total, files: nfiles, shown: matches.slice(0, limit), all: matches, summary, truncated: total > limit, annotated: matches.length };
 }

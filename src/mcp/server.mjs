@@ -5,18 +5,50 @@
  *   - handshake-based (2024-11-05 … 2025-11-25): initialize → notifications/initialized → requests
  *   - stateless 2026-07-28: every request carries `_meta["io.modelcontextprotocol/protocolVersion"]`
  *     and `server/discover` advertises versions, capabilities and instructions.
- * Only tools are exposed (all read-only). stdout carries protocol messages exclusively; logs go to stderr.
+ * Only tools are exposed: read-only ones and `rename_symbol`, which writes when asked to apply
+ * (not at all when the server is started read-only). stdout carries protocol messages exclusively;
+ * logs go to stderr.
  */
+import { safeText } from '../util/safe-text.mjs';
 import readline from 'node:readline';
-import { TOOLS, LEGACY_TOOLS, SERVER_INSTRUCTIONS, callTool } from './tools.mjs';
+import { TOOLS, LEGACY_TOOLS, SERVER_INSTRUCTIONS, READ_ONLY_INSTRUCTIONS, callTool, readOnlyTool } from './tools.mjs';
+
+const MAX_ITEMS = 100;          // an array argument with no maxItems of its own
+const MAX_STRING = 200_000;     // a string argument (an issue pasted as a query is long, not this long)
+
+/**
+ * The arguments as the tool's schema bounds them: numbers clamped to minimum/maximum, arrays cut
+ * to maxItems (else MAX_ITEMS), strings to MAX_STRING. A client is not trusted to respect the schema,
+ * and `depth: 1e9` or ten thousand queries would otherwise hold the server.
+ */
+export function boundArgs(schema, raw) {
+    const args = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+    const props = schema?.properties ?? {};
+    const str = (v) => (typeof v === 'string' && v.length > MAX_STRING ? v.slice(0, MAX_STRING) : v);
+    for (const [k, v] of Object.entries(args)) {
+        const p = props[k];
+        // a number sent as text ("100000") is clamped like a number, not passed through unbounded
+        if (p && (p.type === 'integer' || p.type === 'number') && v != null) {
+            const x = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN;
+            let n = Number.isFinite(x) ? x : (p.default ?? p.minimum ?? 0);
+            if (p.type === 'integer') n = Math.trunc(n);
+            if (p.minimum != null) n = Math.max(p.minimum, n);
+            if (p.maximum != null) n = Math.min(p.maximum, n);
+            args[k] = n;
+        } else if (Array.isArray(v)) args[k] = v.slice(0, p?.maxItems ?? MAX_ITEMS).map(str);
+        else args[k] = str(v);
+    }
+    return args;
+}
 
 export const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const LATEST_HANDSHAKE = '2025-11-25';
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
 
 export class McpServer {
-    constructor({ intel, name = 'graph-indexer', version = '0.0.0', log = () => {}, ready = Promise.resolve() }) {
+    constructor({ intel, name = 'graph-indexer', version = '0.0.0', log = () => {}, ready = Promise.resolve(), readOnly = false }) {
         this.intel = intel;
+        this.readOnly = !!readOnly;    // no tool writes: `rename_symbol` lists its edits
         this.info = { name, version };
         this.log = log;
         this.ready = ready;            // resolves when the initial index is usable
@@ -64,66 +96,70 @@ export class McpServer {
             this.#error(id, -32022, `Unsupported protocol version: ${reqVersion}`, { supported: SUPPORTED_VERSIONS, requested: reqVersion });
             return;
         }
+        // 2026-07-28 results say whether they are complete (or need more input from the client);
+        // a client of that version ignores a result without it
+        const stateless = this.#requestVersion(params) === '2026-07-28' || method === 'server/discover';
+        const done = (res) => this.#result(id, stateless ? { resultType: 'complete', ...res } : res);
         try {
             switch (method) {
                 case 'initialize': {
                     const requested = params?.protocolVersion;
                     const version = SUPPORTED_VERSIONS.includes(requested) && requested !== '2026-07-28' ? requested : LATEST_HANDSHAKE;
                     this.negotiated = version;
-                    this.#result(id, {
+                    done({
                         protocolVersion: version,
                         capabilities: { tools: { listChanged: false } },
                         serverInfo: { ...this.info, title: 'graph-indexer — code graph & search' },
-                        instructions: SERVER_INSTRUCTIONS,
+                        instructions: this.readOnly ? READ_ONLY_INSTRUCTIONS(SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
                     });
                     return;
                 }
                 case 'server/discover':
-                    this.#result(id, {
+                    done({
                         supportedVersions: SUPPORTED_VERSIONS,
                         capabilities: { tools: { listChanged: false } },
-                        instructions: SERVER_INSTRUCTIONS,
+                        instructions: this.readOnly ? READ_ONLY_INSTRUCTIONS(SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
                         ttlMs: 3_600_000,
                         cacheScope: 'private',
                         _meta: { 'io.modelcontextprotocol/serverInfo': this.info },
                     });
                     return;
                 case 'ping':
-                    this.#result(id, {});
+                    done({});
                     return;
                 case 'tools/list': {
-                    const res = { tools: TOOLS.map(({ name, title, description, inputSchema, annotations, _meta }) => ({ name, title, description, inputSchema, annotations, ...(_meta ? { _meta } : {}) })) };
+                    const res = { tools: TOOLS.map(t => (this.readOnly ? readOnlyTool(t) : t)).map(({ name, title, description, inputSchema, annotations, _meta }) => ({ name, title, description, inputSchema, annotations, ...(_meta ? { _meta } : {}) })) };
                     if (this.#requestVersion(params) === '2026-07-28') Object.assign(res, { ttlMs: 3_600_000, cacheScope: 'private' });
-                    this.#result(id, res);
+                    done(res);
                     return;
                 }
                 case 'tools/call': {
                     const name = params?.name;
                     const tool = TOOLS.find(t => t.name === name) ?? LEGACY_TOOLS.find(t => t.name === name);
                     if (!tool) { this.#error(id, -32602, `Unknown tool: ${name}`); return; }
-                    const args = params?.arguments ?? {};
+                    const args = boundArgs(tool.inputSchema, params?.arguments);
                     const missing = (tool.inputSchema.required ?? []).filter(k => args[k] === undefined || args[k] === null || args[k] === '');
                     if (missing.length) {
-                        this.#result(id, { content: [{ type: 'text', text: `Missing required argument(s): ${missing.join(', ')}.` }], isError: true });
+                        done({ content: [{ type: 'text', text: `Missing required argument(s): ${missing.join(', ')}.` }], isError: true });
                         return;
                     }
                     this.inflight++;
                     try {
                         const note = await this.#awaitReady();
                         await this.intel.ensureFresh();
-                        const text = await callTool(this.intel, name, args);
-                        this.#result(id, { content: [{ type: 'text', text: note ? `${note}\n${text}` : text }] });
+                        const text = await callTool(this.intel, name, args, { readOnly: this.readOnly });
+                        done({ content: [{ type: 'text', text: safeText(note ? `${note}\n${text}` : text) }] });
                     } catch (err) {
                         this.log(`tool ${name} failed: ${err.stack || err.message}`);
-                        this.#result(id, { content: [{ type: 'text', text: `graph-indexer error in ${name}: ${err.message}` }], isError: true });
+                        done({ content: [{ type: 'text', text: safeText(`graph-indexer error in ${name}: ${err.message}`) }], isError: true });
                     } finally { this.inflight--; }
                     return;
                 }
-                case 'resources/list': this.#result(id, { resources: [] }); return;
-                case 'resources/templates/list': this.#result(id, { resourceTemplates: [] }); return;
-                case 'prompts/list': this.#result(id, { prompts: [] }); return;
-                case 'logging/setLevel': this.#result(id, {}); return;
-                case 'completion/complete': this.#result(id, { completion: { values: [], hasMore: false } }); return;
+                case 'resources/list': done({ resources: [] }); return;
+                case 'resources/templates/list': done({ resourceTemplates: [] }); return;
+                case 'prompts/list': done({ prompts: [] }); return;
+                case 'logging/setLevel': done({}); return;
+                case 'completion/complete': done({ completion: { values: [], hasMore: false } }); return;
                 default:
                     this.#error(id, -32601, `Method not found: ${method}`);
             }

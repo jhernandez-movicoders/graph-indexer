@@ -16,7 +16,7 @@
  *   { v, version, op: 'hook', event, input }     → { ok, out }   out: what the hook prints, or null
  *   { v, version, op: 'tool', calls }            → { ok, out }   out: the CLI's output text
  * A request from another graph-indexer version gets { ok: false } and the client falls back, except
- * from thin clients that only relay hooks (`any: true`, integrations/claude-code/hooks/gi-hook.mjs).
+ * from thin clients that only relay hooks (`any: true`, integrations/claude-code-local/hooks/gi-hook.mjs).
  *
  * The socket is only reachable by its owner: inside the repository's .graph-indexer/ directory,
  * or, when that path is too long for a Unix socket, in a per-user directory with mode 0700 that
@@ -33,24 +33,49 @@ const PROTOCOL = 1;
 const MAX_REQUEST = 8 * 1024 * 1024;
 const WIN = process.platform === 'win32';
 
+/**
+ * Windows: the file holding the resident's random pipe id, in the user's own profile, never in the
+ * repository (a repository could ship one, and its name would then be known to anyone).
+ */
+function pipeIdFile(abs) {
+    const hash = crypto.createHash('sha256').update(abs).digest('hex').slice(0, 16);
+    return path.join(process.env.LOCALAPPDATA || os.homedir(), 'graph-indexer', 'pipes', `${hash}.id`);
+}
+
 /** Where the resident for `root` listens. */
 export function socketPath(root) {
     const abs = path.resolve(root);
     const hash = crypto.createHash('sha256').update(abs).digest('hex').slice(0, 16);
-    if (WIN) return `\\\\.\\pipe\\graph-indexer-${hash}`;
+    // a pipe name anyone could compute would let another user of the machine create it first and
+    // answer as the resident: the name carries a random id kept in the private data directory
+    if (WIN) {
+        let id = '';
+        try { id = fs.readFileSync(pipeIdFile(abs), 'utf8').trim(); } catch { /* no resident yet */ }
+        return /^[0-9a-f]{32}$/.test(id) ? `\\\\.\\pipe\\graph-indexer-${hash}-${id}` : null;
+    }
     const inRepo = path.join(abs, DATA_DIR_NAME, 'resident.sock');
     // Unix socket paths are limited to 104–108 bytes
     if (Buffer.byteLength(inRepo) <= 100) return inRepo;
     return path.join(os.tmpdir(), `graph-indexer-${process.getuid?.() ?? 'user'}`, `${hash}.sock`);
 }
 
-/** A per-user directory in the temp dir must belong to us and be closed to everyone else. */
+const mine = (st) => (process.getuid ? st.uid === process.getuid() : true);
+
+/**
+ * The socket's directory must be a real directory of ours (not a link the repository committed);
+ * a per-user directory in the temp dir must also be closed to everyone else.
+ */
 function privateDir(dir, root) {
-    if (WIN || dir === path.join(path.resolve(root), DATA_DIR_NAME)) return true;
+    if (WIN) return true;
     try {
         const st = fs.lstatSync(dir);
-        return st.isDirectory() && (process.getuid ? st.uid === process.getuid() : true) && (st.mode & 0o077) === 0;
+        return st.isDirectory() && mine(st) && (dir === path.join(path.resolve(root), DATA_DIR_NAME) || (st.mode & 0o077) === 0);
     } catch { return false; }
+}
+
+/** A socket of ours, not a file or a listener someone else put there. */
+function ownSocket(file) {
+    try { const st = fs.lstatSync(file); return st.isSocket() && mine(st); } catch { return false; }
 }
 
 const disabled = () => process.env.GRAPH_INDEXER_RESIDENT === '0';
@@ -64,7 +89,7 @@ export const residentRequired = () => process.env.GRAPH_INDEXER_RESIDENT === 're
 export function askResident(root, request, { version, connectMs = 250, totalMs = 5000 } = {}) {
     if (disabled()) return Promise.resolve(null);
     const file = socketPath(root);
-    if (!WIN && (!fs.existsSync(file) || !privateDir(path.dirname(file), root))) return Promise.resolve(null);
+    if (!file || (!WIN && (!ownSocket(file) || !privateDir(path.dirname(file), root)))) return Promise.resolve(null);
     return new Promise((resolve) => {
         let done = false, connected = false, buf = '';
         const sock = net.createConnection(file);
@@ -104,7 +129,7 @@ export function askResident(root, request, { version, connectMs = 250, totalMs =
  */
 export async function startResident({ root, version, handle, log = () => {}, idleMs = 0, onIdle = null, wanted = () => true }) {
     if (disabled()) return null;
-    const file = socketPath(root);
+    let file = socketPath(root);
     if (!WIN) {
         const dir = path.dirname(file);
         try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { /* checked below */ }
@@ -113,6 +138,19 @@ export async function startResident({ root, version, handle, log = () => {}, idl
     // another resident may serve this repository already; a dead one leaves its socket file behind
     if (await askResident(root, { op: 'ping' }, { version, connectMs: 300, totalMs: 1500 })) return null;
     if (!WIN) { try { fs.unlinkSync(file); } catch { /* none */ } }
+    else {
+        // a fresh pipe id for this resident (see socketPath)
+        const idFile = pipeIdFile(path.resolve(root));
+        const id = crypto.randomBytes(16).toString('hex');
+        try {
+            fs.mkdirSync(path.dirname(idFile), { recursive: true });
+            fs.writeFileSync(idFile, id, { mode: 0o600 });
+        } catch (e) { log(`resident: cannot write ${idFile} (${e.message}); not listening`); return null; }
+        // hook clients of 3.2.0 and earlier read the id from the repository's data directory: written
+        // there too so they still relay (they alone keep trusting that copy)
+        try { fs.writeFileSync(path.join(path.resolve(root), DATA_DIR_NAME, 'resident.pipe-id'), id, { mode: 0o600 }); } catch { /* old clients start their own */ }
+        file = socketPath(root);
+    }
 
     let last = Date.now();
     const server = net.createServer((sock) => {

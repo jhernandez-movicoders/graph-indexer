@@ -6,7 +6,8 @@
  *   graph-indexer index   [--repo DIR]                build / update the index and print stats
  *   graph-indexer init    [--repo DIR] [--agents …]   wire the MCP server into your coding agents
  *   graph-indexer status  [--repo DIR]
- *   graph-indexer search   <query>  [--path P] [--kind K] [--limit N]
+ *   graph-indexer explore  <task in words> [--symbols a,b] [--path P] [--max-tokens N]
+ *   graph-indexer search   <query>  [--or QUERY]… [--path P] [--kind K] [--limit N]
  *   graph-indexer read     <target>… [--full]           symbols, file:START-END ranges or files, with the
  *                                                        definitions each one uses
  *   graph-indexer symbol   <name>…  [--no-code]
@@ -15,6 +16,7 @@
  *   graph-indexer impact   [--symbols a,b] [--files x,y] [--diff] [--depth N]
  *   graph-indexer outline  [path]   [--focus TEXT] [--max-tokens N]
  *   graph-indexer files    <text|glob> [--path P]
+ *   graph-indexer demo                             grep versus exact uses, on this repository
  *
  * The query commands print exactly what the MCP tools return, so humans (and agents limited to a
  * shell) get the same answers.
@@ -33,6 +35,8 @@ let cmd = aliasOf[invokedAs] ?? null;
 if (!cmd && argv.length && !argv[0].startsWith('-')) { const c = argv.shift(); cmd = aliasOf[c] ?? c; }
 
 function flag(name) { const i = argv.indexOf(name); if (i < 0) return false; argv.splice(i, 1); return true; }
+/** Every value of a repeatable option (`--or a --or b`). */
+function opts(name) { const out = []; let v; while ((v = opt(name)) != null) out.push(v); return out; }
 function opt(name, dflt = null) {
     const i = argv.indexOf(name);
     if (i < 0) return dflt;
@@ -80,14 +84,16 @@ async function runTools(calls) {
     const { askResident, residentRequired } = await import('../src/cli/resident.mjs');
     const root = repoArg ? path.resolve(repoArg) : findRepoRoot(process.cwd());
     const reply = await askResident(root, { op: 'tool', calls }, { version: pkg.version, totalMs: 60_000 });
-    if (reply && typeof reply.out === 'string') { process.stdout.write(reply.out + '\n'); return; }
+    const { safeText } = await import('../src/util/safe-text.mjs');
+    // escaped here too: a resident of another version may answer
+    if (reply && typeof reply.out === 'string') { process.stdout.write(safeText(reply.out) + '\n'); return; }
     if (residentRequired()) { process.stderr.write('graph-indexer: no resident process answers for this repository\n'); process.exitCode = 3; return; }
     const intel = await openIntel({ quiet: true });
     const { callTool } = await import('../src/mcp/tools.mjs');
     try {
         const outs = [];
         for (const [name, args] of calls) outs.push(await callTool(intel, name, args, { cli: true }));
-        process.stdout.write(outs.join('\n\n') + '\n');
+        process.stdout.write(safeText(outs.join('\n\n')) + '\n');
     } finally { intel.close(); }
 }
 
@@ -95,7 +101,7 @@ async function runTools(calls) {
  * Answer hooks and CLI queries for this index over the repository's local socket (see
  * src/cli/resident.mjs). Resolves to null when another process already does.
  */
-async function serveResident(intel, { idleMs = 0, onIdle = null } = {}) {
+async function serveResident(intel, { idleMs = 0, onIdle = null, readOnly = false } = {}) {
     const { startResident } = await import('../src/cli/resident.mjs');
     const hold = async () => ({ intel, release() {} });
     return startResident({
@@ -103,16 +109,15 @@ async function serveResident(intel, { idleMs = 0, onIdle = null } = {}) {
         wanted: () => fs.existsSync(intel.dbPath),
         handle: async (req) => {
             if (req.op === 'hook') {
-                // `serve` answers while its index is still being built; the prompt hook says a list is complete, so it waits
-                if (req.event === 'prompt') await intel.ready;
                 const { handleHook } = await import('../src/cli/hook.mjs');
                 return handleHook(String(req.event ?? ''), req.input ?? {}, { root: intel.root, acquire: hold });
             }
             if (req.op === 'tool' && Array.isArray(req.calls)) {
                 const { callTool } = await import('../src/mcp/tools.mjs');
                 const outs = [];
-                for (const [name, args] of req.calls) outs.push(await callTool(intel, name, args ?? {}, { cli: true }));
-                return outs.join('\n\n');
+                for (const [name, args] of req.calls) outs.push(await callTool(intel, name, args ?? {}, { cli: true, readOnly }));
+                const { safeText } = await import('../src/util/safe-text.mjs');
+                return safeText(outs.join('\n\n'));
             }
             return null;
         },
@@ -122,22 +127,34 @@ async function serveResident(intel, { idleMs = 0, onIdle = null } = {}) {
 const HELP = `graph-indexer ${pkg.version} — live code graph & search for AI coding agents (MCP)
 
 Usage:
-  graph-indexer init [--repo DIR] [--agents claude,cursor,vscode,gemini,codex,opencode,junie,zed,devin] [--all] [--hooks] [--local] [--dry-run] [--no-instructions] [--no-helper]
-  graph-indexer serve [--repo DIR]          start the MCP server on stdio
+  graph-indexer init [--repo DIR] [--agents claude,cursor,vscode,gemini,codex,opencode,junie,zed,devin] [--all] [--hooks] [--local] [--dry-run] [--no-instructions] [--no-helper] [--no-demo]
+  graph-indexer serve [--repo DIR] [--read-only]
+                                                   start the MCP server on stdio (--read-only: no tool writes)
   graph-indexer index [--repo DIR]          build or update the index
   graph-indexer status [--repo DIR]
-  graph-indexer search <query> [--path P] [--kind K] [--limit N]
+  graph-indexer explore <task in words> [--or QUERY]… [--symbols a,b] [--path P] [--max-tokens N]
+                                                   relevant code, callers, definitions used and tests
+  graph-indexer search <query> [--or QUERY]… [--path P] [--kind K] [--limit N]
+                                                   --or: other phrasings of the same need, fused
   graph-indexer grep <regex> [--path P] [--literal|-F] [-i] [--limit N]
   graph-indexer files <text|glob> [--path P] [--limit N]    find files by path or name
+  graph-indexer demo                               a method that shares its name: grep versus its exact uses
+  graph-indexer report                             summary to paste into an issue (no paths, names or code)
+  graph-indexer routes [path | METHOD /path]       HTTP routes and their handlers
+  graph-indexer inject [token | class]             dependency injection: tokens, providers, injection points
+  graph-indexer models [name | table]              ORM models: table, migrations, Prisma client calls
   graph-indexer read <target>… [--full] [--max-lines N]   symbols (Class.method), ranges (file:10-80) or files,
                                                    with where each name they use is defined
   graph-indexer symbol <name>… [--no-code]         one or several definitions
   graph-indexer refs <name> [--kind call|type|inherit|new|value|decorator] [--path P] [--no-tests]
   graph-indexer callgraph <name> [--direction callers|callees|both] [--depth N] [--no-tests]
   graph-indexer impact [--symbols a,b] [--files x,y] [--diff] [--depth N]
+  graph-indexer rename <symbol> <new-name> [--write] [--min-confidence exact|high]
   graph-indexer outline [path] [--focus TEXT] [--max-tokens N]
   graph-indexer check [--files x,y] [--base REV]     verify uncommitted edits
-  graph-indexer hook post-tool|session-start|subagent-start   agent hook (JSON on stdin)
+  graph-indexer hook post-tool|session-start|subagent-start|prompt   agent hook (JSON on stdin)
+  graph-indexer semantic install|status        optional static code-embedding model (32 MB, MIT) for
+                                                   search in words; used with GRAPH_INDEXER_SEMANTIC=1
   graph-indexer daemon [--idle-minutes N]           keep the index open for hooks and CLI queries
                                                    (the hooks start it; the MCP server does the same)
 
@@ -148,14 +165,17 @@ async function main() {
     if (cmd === 'version' || flag('--version')) { process.stdout.write(pkg.version + '\n'); return; }
     switch (cmd) {
         case 'serve': {
+            // --read-only: no tool writes (`rename_symbol` lists its edits, as it does without `apply`)
+            const readOnly = flag('--read-only') || /^(1|true|yes)$/i.test(process.env.GRAPH_INDEXER_READ_ONLY ?? '');
             const intel = await openIntel({ watch: true, background: true, quiet: true });
             const { McpServer } = await import('../src/mcp/server.mjs');
-            const server = new McpServer({ intel, version: pkg.version, log, ready: intel.ready });
-            intel.ready.then((r) => log(`index ready: ${r.total} files (${r.added} added, ${r.changed} changed, ${r.removed} removed) in ${r.ms} ms`)).catch((e) => log(`indexing failed: ${e.stack || e.message}`));
+            const server = new McpServer({ intel, version: pkg.version, log, ready: intel.ready, readOnly });
+            intel.ready.then((r) => r && log(`index ready: ${r.total} files (${r.added} added, ${r.changed} changed, ${r.removed} removed) in ${r.ms} ms`)).catch((e) => log(`indexing failed: ${e.stack || e.message}`));
             server.onClose = () => { intel.close(); process.exit(0); };
             server.listen();
             for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { intel.close(); process.exit(0); });
-            serveResident(intel).catch((e) => log(`resident: ${e.message}`));
+            // a read-only server answers CLI queries over its socket read-only too: it never writes for a client that asks it to
+            serveResident(intel, { readOnly }).catch((e) => log(`resident: ${e.message}`));
             return;
         }
         case 'daemon': {
@@ -170,6 +190,17 @@ async function main() {
             const res = await serveResident(intel, { idleMs: idle * 60_000, onIdle: stop });
             if (!res) { intel.close(); return; }
             for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, stop);
+            return;
+        }
+        case 'semantic': {
+            const { installModel, modelDir, semanticEnabled, MODEL } = await import('../src/search/semantic.mjs');
+            const sub = argv.shift() ?? 'status';
+            if (sub === 'install') {
+                const dir = await installModel({ log });
+                process.stdout.write(`${MODEL.repo}@${MODEL.revision.slice(0, 12)} (${MODEL.license}) installed in ${dir}\nTurn the semantic channel on with GRAPH_INDEXER_SEMANTIC=1.\n`);
+            } else {
+                process.stdout.write(JSON.stringify({ model: MODEL.repo, revision: MODEL.revision, dir: modelDir(), installed: fs.existsSync(path.join(modelDir(), 'model.safetensors')), enabled: semanticEnabled() }, null, 2) + '\n');
+            }
             return;
         }
         case 'index': {
@@ -193,9 +224,13 @@ async function main() {
             await runInit({ argv, opt, flag, log, version: pkg.version, repo: repoArg });
             return;
         }
+        case 'explore': {
+            const symbols = (opt('--symbols') ?? '').split(',').filter(Boolean); const pathF = opt('--path'); const maxTokens = Number(opt('--max-tokens', 2000)); const queries = opts('--or');
+            return runTool('explore', { query: argv.join(' '), queries, symbols, path: pathF, max_tokens: maxTokens });
+        }
         case 'search': {
-            const pathF = opt('--path'); const kind = opt('--kind'); const limit = Number(opt('--limit', 8));
-            return runTool('search_code', { query: argv.join(' '), path: pathF, kind, limit });
+            const pathF = opt('--path'); const kind = opt('--kind'); const limit = Number(opt('--limit', 8)); const queries = opts('--or');
+            return runTool('search_code', { query: argv.join(' '), queries, path: pathF, kind, limit });
         }
         case 'grep': {
             const pathF = opt('--path'); const literal = flag('--literal') || flag('-F'); const ic = flag('-i') || flag('--ignore-case'); const limit = Number(opt('--limit', 60));
@@ -235,6 +270,22 @@ async function main() {
         case 'check': {
             const files = (opt('--files') ?? '').split(',').filter(Boolean); const base = opt('--base', 'HEAD');
             return runTool('check_changes', { files, base });
+        }
+        case 'rename': {
+            const write = flag('--write'); const min = opt('--min-confidence', 'exact');
+            return runTool('rename_symbol', { symbol: argv[0], new_name: argv[1], apply: write, min_confidence: min });
+        }
+        case 'demo': return runTool('demo', {});
+        case 'routes': return runTool('routes', { filter: argv.join(' ') });
+        case 'inject': return runTool('inject', { filter: argv.join(' ') });
+        case 'models': return runTool('models', { filter: argv.join(' ') });
+        case 'report': {
+            // for bug reports: sizes, languages, binding rates and latencies — no paths, names or code
+            const intel = await openIntel({ quiet: true });
+            const { reportText } = await import('../src/query/report.mjs');
+            process.stdout.write(await reportText(intel, { version: pkg.version }) + '\n');
+            intel.close();
+            return;
         }
         case 'files': {
             const pathF = opt('--path'); const limit = Number(opt('--limit', 100));

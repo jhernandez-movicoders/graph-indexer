@@ -17,10 +17,9 @@
  *   session-start   one line saying the index exists (builds it in the background if missing), plus
  *                   the lookup rules when the repository's instruction files do not carry them
  *   subagent-start  the line and the lookup rules, for subagents that do not read CLAUDE.md/AGENTS.md
- *   prompt          (UserPromptSubmit) the code names the request mentions, resolved before the first
- *                   turn: definition, implementations, uses with their enclosing functions and whether
- *                   the list is complete, and one more level of callers when it asks for paths or impact
- *                   (src/cli/prompt.mjs)
+ *   prompt          (UserPromptSubmit, opt-in) find_references on the code a request names, and
+ *                   call_graph's callers when it asks about paths or impact, as the tools answer
+ *                   (src/cli/prompt.mjs); nothing while the index is being built
  *
  * Staying quiet until the agent is crawling matters: context added to every search made "where is
  * X" questions dearer in other projects' measurements. Fail-open by design: any error, timeout or
@@ -30,17 +29,22 @@
  * repository, with the index already open (src/cli/resident.mjs); otherwise the hook opens the
  * index itself and starts a daemon for the next calls.
  */
+import { safeText } from '../util/safe-text.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { findRepoRoot, dataDir, DATA_DIR_NAME } from '../util/paths.mjs';
-import { specForPath } from '../parse/languages.mjs';
+import { findRepoRoot, dataDir, DATA_DIR_NAME, readRepoFile } from '../util/paths.mjs';
+import { gitSync } from '../util/git.mjs';
+import { codeSpecForPath as specForPath } from '../parse/languages.mjs'; // hooks report on code files only
 
 const MAX_CONTEXT = 1500;
-// a resolved request replaces the searches the agent would otherwise make, so it may say more
-const MAX_PROMPT_CONTEXT = 6500;
+// a request answered by the tools replaces calls the agent would otherwise make, so it may say more,
+// though not much more: in local use, 95% of the answers for names written as code took under
+// 3,000 characters, and agents still searched for the same names after one in six of them. A
+// longer answer lists fewer lines, as the tool does with a smaller `limit`
+const MAX_PROMPT_CONTEXT = 3000;
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'edit', 'write', 'apply_patch', 'replace', 'write_file']);
 const GREP_TOOLS = new Set(['Grep', 'grep', 'search_file_content', 'grep_search']);
 const READ_TOOLS = new Set(['Read', 'read_file', 'read', 'view']);
@@ -64,6 +68,7 @@ const isCursor = (input) => /^[a-z]/.test(input.hook_event_name ?? '') || input.
 /** What the hook prints for `context` in the calling host's format, or null for nothing. */
 function format(event, context, input = {}, max = MAX_CONTEXT) {
     if (!context) return null;
+    context = safeText(context);
     const text = context.length > max ? context.slice(0, max - 1) + '…' : context;
     const out = isCursor(input) ? { additional_context: text } : { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
     return JSON.stringify(out);
@@ -84,30 +89,88 @@ function responseText(input) {
 /** Navigation calls since the last edit and definitions already shown, per session (crawl detector). */
 function sessionState(input) {
     const id = String(input.session_id ?? input.sessionId ?? input.conversation_id ?? 'default').replace(/[^\w.-]/g, '_').slice(0, 80);
-    const file = path.join(os.tmpdir(), 'graph-indexer-hooks', `${id}.json`);
+    // a per-user directory closed to others: in a shared temp dir another user could otherwise read
+    // the state or plant links that the next save writes through
+    const dir = path.join(os.tmpdir(), `graph-indexer-hooks-${process.getuid?.() ?? 'user'}`);
+    const file = path.join(dir, `${id}.json`);
+    const privateDir = () => {
+        if (process.platform === 'win32') return true;
+        try { const d = fs.lstatSync(dir); return d.isDirectory() && d.uid === process.getuid() && (d.mode & 0o077) === 0; } catch { return false; }
+    };
     let st = { nav: 0, shown: [] };
-    try { st = { ...st, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch { /* first call */ }
+    try { if (privateDir() && fs.lstatSync(file).isFile()) st = { ...st, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch { /* first call */ }
     return {
         st,
         save() {
             try {
-                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+                if (!privateDir()) return;
                 st.shown = st.shown.slice(-400);
-                fs.writeFileSync(file, JSON.stringify(st));
+                const tmp = `${file}.${process.pid}.tmp`;
+                fs.writeFileSync(tmp, JSON.stringify(st), { flag: 'wx', mode: 0o600 });
+                fs.renameSync(tmp, file);
             } catch { /* optional */ }
         },
     };
 }
 
+/**
+ * The commands of a shell line, split at `;`, `&&`, `||` and newlines outside quotes, with heredoc
+ * bodies dropped and `cd DIR` steps left out (agents write `cd repo; sed -n …; grep …`).
+ */
+export function shellSegments(command) {
+    return splitShell(command).filter(x => !/^cd\s+\S+$/.test(x));
+}
+
+function splitShell(command) {
+    const src = String(command ?? '');
+    const out = [];
+    let cur = '', q = null;
+    const lines = src.split('\n');
+    for (let li = 0; li < lines.length; li++) {
+        const line = lines[li];
+        for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (q) { cur += ch; if (ch === q) q = null; else if (ch === '\\' && q === '"' && i + 1 < line.length) cur += line[++i]; continue; }
+            if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
+            if (ch === '\\' && i + 1 < line.length) { cur += ch + line[++i]; continue; }
+            if (ch === ';' || (ch === '&' && line[i + 1] === '&') || (ch === '|' && line[i + 1] === '|')) {
+                out.push(cur); cur = '';
+                if (ch !== ';') i++;
+                continue;
+            }
+            cur += ch;
+        }
+        if (q) { cur += '\n'; continue; } // a quoted string spanning lines
+        // a heredoc (`<<'EOF'`): skip its body up to the delimiter
+        const hd = /<<-?\s*['"]?(\w+)['"]?/.exec(cur);
+        out.push(cur); cur = '';
+        if (hd) while (li + 1 < lines.length && lines[li + 1].trim() !== hd[1]) li++;
+        if (hd) li++;
+    }
+    if (cur) out.push(cur);
+    return out.map(x => x.trim()).filter(Boolean);
+}
+
 /** A file read through the shell: [file, from, to] for `sed -n 'a,bp' f`, `head -n N f`, `cat f`, `nl -ba f | sed -n …`. */
 export function shellRead(command) {
-    const c = String(command ?? '').replace(/^\s*cd\s+\S+\s*&&\s*/, '');
-    let m;
-    if ((m = /^(?:nl\s+-ba\s+|cat\s+-n\s+)(\S+)\s*\|\s*sed\s+-n\s+['"]?(\d+),(\d+)p['"]?\s*$/.exec(c))) return [m[1], +m[2], +m[3]];
-    if ((m = /^sed\s+-n\s+['"]?(\d+),(\d+)p['"]?\s+(\S+)\s*$/.exec(c))) return [m[3], +m[1], +m[2]];
-    if ((m = /^head\s+-(?:n\s*)?(\d+)\s+(\S+)\s*$/.exec(c))) return [m[2], 1, +m[1]];
-    if ((m = /^cat\s+(?:-n\s+)?(\S+\.\w+)\s*$/.exec(c))) return [m[1], 1, 2000];
-    return null;
+    return shellReads(command)[0] ?? null;
+}
+
+/** Every file read in a shell line (`cd repo; sed -n 10,40p a.py; sed -n 5,9p b.py`), relative paths resolved against a `cd` before them. */
+export function shellReads(command) {
+    const out = [];
+    let dir = null;
+    const at = (f) => (dir && !path.isAbsolute(f) ? path.join(dir, f) : f);
+    for (const c of splitShell(command)) {
+        let m;
+        if ((m = /^cd\s+(['"]?)(\S+)\1$/.exec(c))) { dir = path.isAbsolute(m[2]) ? m[2] : path.join(dir ?? '', m[2]); continue; }
+        if ((m = /^(?:nl\s+-ba\s+|cat\s+-n\s+)(\S+)\s*\|\s*sed\s+-n\s+['"]?(\d+),(\d+)p['"]?\s*$/.exec(c))) out.push([at(m[1]), +m[2], +m[3]]);
+        else if ((m = /^sed\s+-n\s+['"]?(\d+),(\d+)p['"]?\s+(\S+)\s*$/.exec(c))) out.push([at(m[3]), +m[1], +m[2]]);
+        else if ((m = /^head\s+-(?:n\s*)?(\d+)\s+(\S+)\s*$/.exec(c))) out.push([at(m[2]), 1, +m[1]]);
+        else if ((m = /^cat\s+(?:-n\s+)?(\S+\.\w+)\s*$/.exec(c))) out.push([at(m[1]), 1, 2000]);
+    }
+    return out;
 }
 
 /** Minimal shell-words split (quotes and escapes) for extracting a grep pattern. */
@@ -129,7 +192,8 @@ function shellWords(s) {
 
 /** The pattern of a grep-like shell command (first non-option word, or the value of -e). */
 export function grepPattern(command) {
-    const m = SEARCH_CMD.exec(command ?? '');
+    // SEARCH_CMD backtracks quadratically on a long command of many spaces; a pattern sits at its start
+    const m = SEARCH_CMD.exec(String(command ?? '').slice(0, 4096));
     if (!m) return null;
     const words = shellWords(m[2]);
     for (let i = 0; i < words.length; i++) {
@@ -144,7 +208,7 @@ export function grepPattern(command) {
 const hasIndex = (root) => fs.existsSync(path.join(root, DATA_DIR_NAME, 'index.db'));
 
 /** The index for one hook call when no resident process answers: opened, synced, closed after. */
-function localIndex(root) {
+export function localIndex(root) {
     return async () => {
         if (!hasIndex(root)) return null; // never build a whole index inside a tool hook
         const { CodeIntel } = await import('../query/intel.mjs');
@@ -154,28 +218,36 @@ function localIndex(root) {
     };
 }
 
-async function afterEdit(root, input, acquire) {
-    const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path ?? input.tool_input?.path ?? null;
-    if (!file) return null;
-    const rel = path.isAbsolute(file) ? path.relative(root, file).split(path.sep).join('/') : file;
-    if (rel.startsWith('..') || !specForPath(rel)) return null;
+async function afterEdit(root, input, acquire, files = null) {
+    if (!files) {
+        const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path ?? input.tool_input?.path ?? null;
+        if (!file) return null;
+        files = [path.isAbsolute(file) ? path.relative(root, file).split(path.sep).join('/') : file];
+    }
+    files = files.filter(rel => !rel.startsWith('..') && specForPath(rel)).slice(0, 6);
+    if (!files.length) return null;
     const ix = await acquire();
     if (!ix) return null;
     const { intel } = ix;
     try {
         const { checkChanges } = await import('../query/check.mjs');
-        const r = await checkChanges(intel, { files: [rel], tests: false });
+        const r = await checkChanges(intel, { files, tests: false });
         if (r.error) return null;
         const lines = [];
         for (const e of r.syntax.slice(0, 3)) lines.push(`${e.path}:${e.line} has a syntax error introduced since the last commit (${e.missing ? `missing ${e.missing}` : 'unexpected code'}): ${e.text.slice(0, 100)}`);
         for (const a of r.arity.slice(0, 4)) {
-            const sites = a.sites.slice(0, 4).map(x => `${x.path}:${x.line} (passes ${x.argc.n})`).join(', ');
+            const sites = a.sites.slice(0, 4).map(x => `${x.path}:${x.line} (passes ${x.keyword ? `${x.keyword}=` : x.argc.n})`).join(', ');
             lines.push(a.newCall ? `The call at ${sites} does not fit ${a.target}, which takes ${a.is} argument(s).`
+                : a.keyword ? `${a.target} no longer takes a keyword that ${a.sites.length} of its ${a.total} call sites pass: ${sites}${a.sites.length > 4 ? ', …' : ''}.`
                 : `${a.target} now takes ${a.is} argument(s) (was ${a.was}); ${a.sites.length} of its ${a.total} call sites no longer fit: ${sites}${a.sites.length > 4 ? ', …' : ''}.`);
         }
+        for (const m of (r.imports ?? []).slice(0, 3)) {
+            lines.push(`${m.path} was ${m.movedTo ? `moved to ${m.movedTo}` : 'deleted'} but ${m.total} import(s) still use its old path: ${m.sites.slice(0, 4).map(x => `${x.path}:${x.line}`).join(', ')}${m.total > 4 ? ', …' : ''}.`);
+        }
         for (const m of r.removed.slice(0, 3)) {
-            const uses = m.uses.slice(0, 4).map(u => `${u.path}:${u.line}`).join(', ');
-            lines.push(`${m.qname} no longer exists in ${m.path} but is still used ${m.total + m.imports.length} time(s): ${uses}${m.total > 4 ? ', …' : ''}.`);
+            const at = [...m.uses, ...m.imports];
+            const uses = at.slice(0, 4).map(u => `${u.path}:${u.line}`).join(', ');
+            lines.push(`${m.qname} no longer exists in ${m.path} but is still used ${m.total + m.imports.length} time(s): ${uses}${m.total + m.imports.length > 4 ? ', …' : ''}.`);
         }
         if (!lines.length) return null;
         return `graph-indexer check after this edit:\n- ${lines.join('\n- ')}\n(check_changes lists everything, including the tests to run.)`;
@@ -231,61 +303,134 @@ async function afterGrep(root, input, crawling, acquire) {
  * silent when there is none; and while the agent is crawling, where the names the lines use are defined.
  */
 async function afterRead(root, input, state, crawling, acquire) {
-    let file = null, from = 1, to = 2000;
+    let reads = [];
     if (READ_TOOLS.has(input.tool_name)) {
-        file = input.tool_input?.file_path ?? input.tool_input?.path ?? input.tool_input?.absolute_path ?? null;
+        const file = input.tool_input?.file_path ?? input.tool_input?.path ?? input.tool_input?.absolute_path ?? null;
+        let from = 1, to = 2000;
         const off = Number(input.tool_input?.offset ?? 0), lim = Number(input.tool_input?.limit ?? 0);
         if (off > 0) from = off;
         if (lim > 0) to = from + lim - 1;
-    } else {
-        const r = shellRead(input.tool_input?.command);
-        if (!r) return null;
-        [file, from, to] = r;
-    }
-    if (!file) return null;
+        if (file) reads = [[file, from, to]];
+    } else reads = shellReads(input.tool_input?.command);
     const cwd = input.cwd || root;
-    const abs = path.isAbsolute(file) ? file : path.join(cwd, file);
-    const rel = path.relative(root, abs).split(path.sep).join('/');
-    if (rel.startsWith('..') || !specForPath(rel)) return null;
+    const ranges = reads.map(([file, from, to]) => {
+        const abs = path.isAbsolute(file) ? file : path.join(cwd, file);
+        return { rel: path.relative(root, abs).split(path.sep).join('/'), from, to };
+    }).filter(r => !r.rel.startsWith('..') && specForPath(r.rel)).slice(0, 4);
+    if (!ranges.length) return null;
     const ix = await acquire();
     if (!ix) return null;
     const { intel } = ix;
     try {
-        await intel.revalidate([rel]); // a long-lived index may not have seen the file change yet
-        const out = [];
+        await intel.revalidate([...new Set(ranges.map(r => r.rel))]); // a long-lived index may not have seen the file change yet
+        const facts = [], defs = [];
         const { factsForRange, renderFacts } = await import('../query/facts.mjs');
+        const { definitionsUsed } = await import('../query/read.mjs');
         state.st.facts ??= [];
-        const facts = factsForRange(intel, rel, from, to, { max: 4, shown: new Set(state.st.facts) });
-        if (facts.length) {
-            for (const f of facts) state.st.facts.push(f.key);
-            out.push(`graph-indexer, resolved for these lines:\n${renderFacts(facts).map(l => `  ${l}`).join('\n')}`);
+        for (const { rel, from, to } of ranges) {
+            const fs1 = factsForRange(intel, rel, from, to, { max: Math.max(1, 4 - facts.length), shown: new Set(state.st.facts) });
+            for (const f of fs1) { state.st.facts.push(f.key); facts.push(f); }
+            if (crawling) {
+                const n = Math.max(1, to - from + 1);
+                const { rows } = definitionsUsed(intel, rel, from, to, { max: Math.min(12, Math.max(4, Math.round(n / 15))), skipIds: new Set(state.st.shown) });
+                for (const r of rows) { state.st.shown.push(r.id); if (defs.length < 12) defs.push(r); }
+            }
         }
-        if (crawling) {
-            const { definitionsUsed } = await import('../query/read.mjs');
-            const n = Math.max(1, to - from + 1);
-            const { rows } = definitionsUsed(intel, rel, from, to, { max: Math.min(12, Math.max(4, Math.round(n / 15))), skipIds: new Set(state.st.shown) });
-            for (const r of rows) state.st.shown.push(r.id);
-            if (rows.length) out.push(`graph-indexer: where names used in these lines are defined (read them directly instead of searching):\n${rows.map(r => `  ${r.qname} → ${r.path}:${r.start_line}  ${String(r.sig || r.kind).replace(/\s+/g, ' ').replace(/\s+#.*$/, '').slice(0, 100)}`).join('\n')}`);
-        }
+        const out = [];
+        if (facts.length) out.push(`graph-indexer, resolved for these lines:\n${renderFacts(facts).map(l => `  ${l}`).join('\n')}`);
+        if (defs.length) out.push(`graph-indexer: where names used in these lines are defined (read them directly instead of searching):\n${defs.map(r => `  ${r.qname} → ${r.path}:${r.start_line}  ${String(r.sig || r.kind).replace(/\s+/g, ' ').replace(/\s+#.*$/, '').slice(0, 100)}`).join('\n')}`);
         return out.length ? out.join('\n') : null;
     } finally { ix.release(); }
 }
 
+/**
+ * Source files a shell command changed (`sed -i`, a Python heredoc that rewrites a file, a patch):
+ * the working tree's modified and new files whose modification time moved since the hook last
+ * looked, so the edit checker also follows edits made without the edit tool.
+ */
+function shellEdits(root, state) {
+    let r;
+    // hardened (gitSync): a repository's core.fsmonitor or filters would otherwise run
+    try { r = gitSync(root, ['status', '--porcelain', '--untracked-files=all', '-z'], { timeout: 1500 }); } catch { return []; }
+    if (r.status !== 0 || typeof r.stdout !== 'string') return [];
+    // status names paths from the top of the work tree: the index's root can be a directory inside it
+    let prefix = '';
+    try { const p = gitSync(root, ['rev-parse', '--show-prefix'], { timeout: 1500 }); if (p.status === 0) prefix = String(p.stdout).trim(); } catch { /* top level */ }
+    const seen = state.st.mtimes ??= {};
+    const changed = [];
+    for (const e of r.stdout.split('\0')) {
+        if (e.length < 4 || e.startsWith('D') || e[1] === 'D') continue;
+        if (prefix && !e.slice(3).startsWith(prefix)) continue;
+        const rel = e.slice(3 + prefix.length);
+        if (!specForPath(rel) || rel.startsWith(DATA_DIR_NAME + '/')) continue;
+        let m;
+        try { m = fs.statSync(path.join(root, rel)).mtimeMs; } catch { continue; }
+        if (seen[rel] !== m) { seen[rel] = m; changed.push(rel); }
+    }
+    return changed;
+}
+
+/**
+ * A session a program drives (`claude -p`, the Agent SDK): Claude Code says so to its hooks in
+ * CLAUDE_CODE_ENTRYPOINT (`sdk-cli`, `sdk-ts`, `sdk-py`). Its prompts are briefs a program wrote,
+ * not requests the user typed, so the prompt hook skips them; GRAPH_INDEXER_PROMPT_HOOK=all reads
+ * them too (benchmark runs).
+ */
+export const programDriven = (env = process.env) => /^sdk-/.test(env.CLAUDE_CODE_ENTRYPOINT ?? '') && env.GRAPH_INDEXER_PROMPT_HOOK !== 'all';
+
+/** Whether the request may name code (promptNames), before anything opens the index. */
+async function namesCode(input) {
+    const { userText, promptNames } = await import('./prompt.mjs');
+    return promptNames(userText(input.prompt ?? input.user_prompt)).length > 0;
+}
+
+/**
+ * Before the first turn: the tools' answers for the code the request names. Never waits for the
+ * index: while its first build runs this says nothing, and otherwise it brings the index up to
+ * date first, as the MCP server does before every tool call.
+ */
 async function beforePrompt(input, acquire) {
-    const prompt = input.prompt ?? input.user_prompt ?? '';
-    if (!prompt) return null;
-    const { promptNames, promptContext } = await import('./prompt.mjs');
-    if (!promptNames(prompt).length) return null; // nothing to resolve: do not open the index
+    if (!(await namesCode(input))) return null; // nothing that may name code: do not open the index
+    const { userText, promptContext } = await import('./prompt.mjs');
+    const text = userText(input.prompt ?? input.user_prompt);
     const ix = await acquire();
     if (!ix) return null;
-    try { return promptContext(ix.intel, prompt); } finally { ix.release(); }
+    const { intel } = ix;
+    try {
+        if (intel.initialDone === false) return null;
+        await intel.ensureFresh();
+        return await promptContext(intel, text, { budget: MAX_PROMPT_CONTEXT });
+    } finally { ix.release(); }
+}
+
+/**
+ * What GRAPH_INDEXER_PROMPT_LOG (an absolute path; opt-in) records of each prompt the hook reads, one
+ * JSON line on this machine, never the prompt: how many names it looks up, the single words it
+ * leaves out that a definition carries (Router, TIMEOUT: CODE_SHAPE in src/cli/prompt.mjs), the
+ * length of the context it gave, who answered and its own time from the process's start. Null when
+ * it is off. The lookup reads the index in about 2 ms.
+ */
+async function promptEntry(root, input) {
+    const file = process.env.GRAPH_INDEXER_PROMPT_LOG;
+    if (!file || !path.isAbsolute(file) || programDriven()) return null;
+    const { userText, promptNames, loneWords, definedWords } = await import('./prompt.mjs');
+    const text = userText(input.prompt ?? input.user_prompt);
+    const lone = await definedWords(path.join(root, DATA_DIR_NAME, 'index.db'), loneWords(text));
+    return { file, rec: { at: new Date().toISOString(), root, session: input.session_id ?? null, names: promptNames(text).length, lone } };
+}
+
+function logPrompt(entry, out, via) {
+    if (!entry) return;
+    let chars = 0;
+    try { chars = out ? (JSON.parse(out).hookSpecificOutput?.additionalContext ?? out).length : 0; } catch { chars = out.length; }
+    try { fs.appendFileSync(entry.file, JSON.stringify({ ...entry.rec, chars, via, ms: Math.round(performance.now()) }) + '\n', { mode: 0o600 }); } catch { /* optional */ }
 }
 
 // the lookup rules, for sessions and subagents whose instruction files do not carry them
 const RULES = `How to look code up in this repository (graph-indexer):
 - Several things at once: several tool calls in one message, or one search with alternatives — not one search per turn.
 - The function or the 50–100 lines you need, not whole files; to find a definition, search for its definition line (\`def name\`, \`class Name\`) across the package in one search.
-- Exact uses of a function or class, even when other code shares its name: find_references (\`npx graph-indexer refs NAME\` in a shell). Before changing what other code relies on: change_impact; when you are done: check_changes, then run the tests it names, once.`;
+- Exact uses of a function or class, even when other code shares its name: find_references (\`npx -y --prefix / graph-indexer@3 refs NAME\` in a shell). Before changing what other code relies on: change_impact; when you are done: check_changes, then run the tests it names, once.`;
 
 async function sessionLine(root, { rules = false, acquire }) {
     if (!hasIndex(root)) return null; // being built in the background (spawnResident); say nothing yet
@@ -294,9 +439,9 @@ async function sessionLine(root, { rules = false, acquire }) {
     const { intel } = ix;
     try {
         const st = intel.stats();
-        const line = `graph-indexer has a live index of this repository (${st.files} files, ${st.symbols} symbols). Its MCP tools answer with exact locations: find_references (exact uses, even when other code shares the name), change_impact (what a change affects and which tests to run), check_changes (what an edit broke, and the closest tests), call_graph, read_code (symbols or ranges by name, with where each name they use is defined), search_text, search_code and outline.`;
+        const line = `graph-indexer has a live index of this repository (${st.files} files, ${st.symbols} symbols). Its MCP tools answer with exact locations: explore (the code relevant to a task, its callers, the definitions it uses and its tests, in one call), find_references (exact uses, even when other code shares the name), change_impact (what a change affects and which tests to run), check_changes (what an edit broke, and the closest tests), call_graph, read_code (symbols or ranges by name, with where each name they use is defined), search_text, search_code and outline.`;
         // the managed block of `init` already carries the rules; otherwise add them
-        const carried = ['CLAUDE.md', 'AGENTS.md'].some(f => { try { return fs.readFileSync(path.join(root, f), 'utf8').includes('<!-- graph-indexer:start -->'); } catch { return false; } });
+        const carried = ['CLAUDE.md', 'AGENTS.md'].some(f => (readRepoFile(root, f) ?? '').includes('<!-- graph-indexer:start -->'));
         return rules || !carried ? `${line}\n${RULES}` : line;
     } finally { ix.release(); }
 }
@@ -314,6 +459,7 @@ export async function handleHook(event, input, { root, acquire }) {
         const state = sessionState(input);
         if (EDIT_TOOLS.has(tool)) {
             state.st.nav = 0;
+            shellEdits(root, state); // so a later shell command does not report this edit again
             state.save();
             text = await afterEdit(root, input, acquire);
         } else if (GREP_TOOLS.has(tool) || (SHELL_TOOLS.has(tool) && grepPattern(command))) {
@@ -324,6 +470,12 @@ export async function handleHook(event, input, { root, acquire }) {
             state.st.nav++;
             text = await afterRead(root, input, state, state.st.nav >= CRAWL, acquire);
             state.save();
+        } else if (SHELL_TOOLS.has(tool)) {
+            // any other command may have edited files (`sed -i`, a script): check what it changed
+            const changed = shellEdits(root, state);
+            if (changed.length) state.st.nav = 0;
+            state.save();
+            if (changed.length) text = await afterEdit(root, input, acquire, changed);
         }
     } else if (event === 'session-start' || event === 'subagent-start') {
         name ??= event === 'session-start' ? 'SessionStart' : 'SubagentStart';
@@ -332,8 +484,7 @@ export async function handleHook(event, input, { root, acquire }) {
         name ??= 'UserPromptSubmit';
         text = await beforePrompt(input, acquire);
     }
-    const max = event === 'post-tool' ? MAX_CONTEXT : event === 'prompt' ? MAX_PROMPT_CONTEXT : 2500;
-    return format(name, text, input, max);
+    return format(name, text, input, event === 'post-tool' ? MAX_CONTEXT : event === 'prompt' ? MAX_PROMPT_CONTEXT : 2500);
 }
 
 /**
@@ -356,55 +507,83 @@ function spawnResident(root, event) {
     } catch { /* optional */ }
 }
 
-/**
- * A prompt naming code in a checkout whose index is still being built (a new worktree: the session's
- * start launched the build a moment ago) waits for it, up to this long, instead of saying nothing:
- * the request that starts a task is the one that most needs the context. A whole index takes
- * 1.5–7 s on 400–1,600 files.
- */
-const PROMPT_WAIT_MS = 8000;
+// the pid of a child that was still updating the index at a hook's deadline (runHook)
+const finishingMark = (root) => path.join(root, DATA_DIR_NAME, 'hook-child.pid');
 
-/** True when the index is missing, or a resident was launched for it within the last minute. */
-function building(root) {
-    if (!hasIndex(root)) return true;
-    try { return Date.now() - fs.statSync(path.join(root, DATA_DIR_NAME, 'resident.started')).mtimeMs < 60_000; } catch { return false; }
+/**
+ * Whether a child an earlier hook left at its deadline still runs. Its update would be done again
+ * by a new child (or a resident) at the same time: the store takes it, one write transaction after
+ * the other, but each would wait on the other's and repeat its work. A mark older than any update
+ * is not trusted (a pid the system reused).
+ */
+function childFinishing(root) {
+    const mark = finishingMark(root);
+    try {
+        if (Date.now() - fs.statSync(mark).mtimeMs < 30 * 60_000) { process.kill(Number(fs.readFileSync(mark, 'utf8')), 0); return true; }
+    } catch (e) { if (e.code === 'EPERM') return true; } // it runs, as another user
+    try { fs.rmSync(mark, { force: true }); } catch { /* gone */ }
+    return false;
 }
 
-/** Wait for the resident that builds the index to listen, then ask it; null if it does not in time. */
-async function awaitResident(root, request, { version, askResident, until }) {
-    spawnResident(root, 'session-start'); // in case nothing builds it yet: at most once a minute
-    while (Date.now() < until - 300) {
-        if (await askResident(root, { op: 'ping' }, { version, connectMs: 200, totalMs: 300 })) {
-            return askResident(root, request, { version, totalMs: Math.max(300, until - Date.now()) });
-        }
-        await new Promise(r => setTimeout(r, 200));
-    }
-    return null;
+/**
+ * handleHook on an index opened by a child process (src/cli/hook-local.mjs): opening and syncing an
+ * index can take seconds on a large or stale one, or wait on another process's lock, and the hook
+ * can return at its deadline while a process works on, a thread blocked in SQLite cannot. The child
+ * is detached, so it outlives the hook (finishing: see runHook). Resolves to what the hook prints,
+ * or null; `started(child)` gets the process.
+ */
+function handleInChild(event, input, root, started) {
+    return new Promise((resolve) => {
+        const child = spawn(process.execPath, [fileURLToPath(new URL('./hook-local.mjs', import.meta.url))], { stdio: ['pipe', 'pipe', 'ignore'], detached: true, windowsHide: true });
+        started(child);
+        let out = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (d) => { out += d; });
+        child.on('error', () => resolve(null));
+        child.on('close', (code) => resolve(code === 0 && out ? out : null));
+        child.stdin.on('error', () => { /* it went away; 'close' resolves */ });
+        child.stdin.end(JSON.stringify({ event, input, root }));
+    });
 }
 
 export async function runHook(event, { repo = null, version = null } = {}) {
-    const prompt = event === 'prompt';
-    const deadlineMs = event === 'post-tool' ? 4000 : prompt ? PROMPT_WAIT_MS + 1000 : 3000;
-    const timer = setTimeout(() => process.exit(0), deadlineMs); // fail open: never hold the agent up
+    const deadlineMs = event === 'post-tool' ? 4000 : 3000;
+    let root = null, local = null, entry = null;
+    // fail open: never hold the agent up. The index is opened in a child process, so this fires on
+    // time. The child is left to finish: stopped half way, its update would leave the whole
+    // repository to resolve again at the next open (resolve_pending), a pass that on a large one
+    // would be stopped too, and the index would never catch up. Its answer comes too late and is
+    // dropped. Without a child, a resident is started for the calls that follow
+    const timer = setTimeout(() => {
+        if (local && local.exitCode === null && local.signalCode === null) {
+            try { fs.writeFileSync(finishingMark(root), String(local.pid)); } catch { /* best effort */ }
+        } else if (root) spawnResident(root, event);
+        logPrompt(entry, null, 'deadline');
+        process.exit(0);
+    }, deadlineMs);
     try {
         const input = await readStdin();
-        const root = findRepoRoot(input.cwd || repo || process.cwd());
+        // an explicit --repo wins over the session's directory (a session started elsewhere, with
+        // the repository added to it)
+        root = findRepoRoot(repo || input.cwd || process.cwd());
+        if (event === 'prompt') entry = await promptEntry(root, input);
         const { askResident, residentRequired } = await import('./resident.mjs');
-        const request = { op: 'hook', event, input };
-        let reply = await askResident(root, request, { version, totalMs: prompt ? PROMPT_WAIT_MS : 2000 });
-        if (!reply && prompt && process.env.GRAPH_INDEXER_RESIDENT !== '0' && building(root)) {
-            const { promptNames } = await import('./prompt.mjs');
-            if (promptNames(input.prompt ?? input.user_prompt ?? '').length) {
-                reply = await awaitResident(root, request, { version, askResident, until: Date.now() + PROMPT_WAIT_MS });
+        // a prompt in a session a program drives is a brief it wrote, and one that names no code
+        // has nothing to look up: nothing to add, and no resident or index to ask
+        const skip = event === 'prompt' && (programDriven() || !(await namesCode(input)));
+        const reply = skip ? null : await askResident(root, { op: 'hook', event, input }, { version, totalMs: 2000 });
+        let out = null, via = 'none';
+        if (reply) { out = reply.out; via = 'resident'; }
+        else if (!skip && !residentRequired()) {
+            if (childFinishing(root)) via = 'busy';
+            else {
+                via = 'child';
+                out = await handleInChild(event, input, root, (c) => { local = c; });
+                spawnResident(root, event);
             }
         }
-        let out = null;
-        if (reply) out = reply.out;
-        else if (!residentRequired()) {
-            out = await handleHook(event, input, { root, acquire: localIndex(root) });
-            spawnResident(root, event);
-        }
         if (out) process.stdout.write(out + '\n');
+        logPrompt(entry, out, via);
     } catch { /* fail open */ }
     clearTimeout(timer);
 }

@@ -16,18 +16,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # node:sqlite (the index store) needs Node.js 22.5+
+        # every release line `engines` admits (node:sqlite, the index store, behaves differently across them: 26 throws
+        # for an integer a number cannot hold where 22 and 24 round it)
         os: [ubuntu-latest]
-        node-version: ["22", "24"]
+        node-version: ["22", "24", "26"]
         include:
           - os: macos-latest
             node-version: "22"
+          - os: windows-latest
+            node-version: "24"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -49,7 +52,8 @@ jobs:
           TGZ=$(npm pack --silent | tail -1)
           WORK="$RUNNER_TEMP/gi-pack"
           rm -rf "$WORK" && mkdir -p "$WORK/repo/src"
-          tar -xzf "$TGZ" -C "$WORK"
+          # from inside $WORK: Git Bash's tar reads a "D:" in -C as a remote host
+          (cd "$WORK" && tar -xzf "$OLDPWD/$TGZ")
           PKG="$WORK/package"
           for d in bin src vendor/grammars vendor/web-tree-sitter; do
             [ -d "$PKG/$d" ] || { echo "missing $d/ in tarball"; exit 1; }

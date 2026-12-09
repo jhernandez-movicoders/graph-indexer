@@ -5,12 +5,18 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { readRepoFile } from '../util/paths.mjs';
 
 const ECMA_EXTS = ['.ts', '.tsx', '.d.ts', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'];
+// files that are not indexed themselves but decide where imports lead
+const MANIFEST = /(^|\/)(package\.json|[tj]sconfig(\.[\w-]+)?\.json|svelte\.config\.[jt]s|go\.mod|Cargo\.toml)$/;
 
-function readJson(p) {
+/** Is this path a manifest the module map is read from? A change to one can move any import. */
+export function isManifestPath(rel) { return MANIFEST.test(rel); }
+
+function readJson(root, rel) {
     try {
-        const text = fs.readFileSync(p, 'utf8').replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
+        const text = readRepoFile(root, rel).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
         return JSON.parse(text);
     } catch { return null; }
 }
@@ -32,28 +38,49 @@ export class ModuleResolver {
         this.#loadManifests();
     }
 
+    /** @returns {boolean} whether the set of source directories changed (manifests are looked for next to them) */
     addFile(f) {
-        if (this.files.has(f)) return;
+        if (this.files.has(f)) return false;
         this.files.add(f);
         const d = path.posix.dirname(f);
+        const fresh = !this.dirs.has(d);
         (this.dirs.get(d) ?? this.dirs.set(d, []).get(d)).push(f);
         this.bySuffix = null;
+        return fresh;
     }
 
+    /** @returns {boolean} whether the set of source directories changed */
     removeFile(f) {
-        if (!this.files.delete(f)) return;
+        if (!this.files.delete(f)) return false;
         const d = path.posix.dirname(f);
         const list = this.dirs.get(d);
-        if (list) { const i = list.indexOf(f); if (i >= 0) list.splice(i, 1); }
+        let gone = false;
+        // a directory that lost its last file is no package any more (a Go import of it leads nowhere)
+        if (list) { const i = list.indexOf(f); if (i >= 0) list.splice(i, 1); if (!list.length) { this.dirs.delete(d); gone = true; } }
         this.bySuffix = null;
+        return gone;
+    }
+
+    /** Read the manifests again (after one changed, or the file list did). */
+    reloadManifests() { this.#loadManifests(); }
+
+    /**
+     * Everything the manifests contribute to resolution, as one string: when it differs from the one
+     * an index was resolved with, every import has to be looked at again.
+     */
+    fingerprint() {
+        const pkgs = [...this.packages].map(([name, { dir, json: j }]) => [name, dir, j.source, j.types, j.typings, j.module, j.main, j.imports]).sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+        return JSON.stringify([pkgs, [...this.tsScopes].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)), this.goModules, [...this.rustCrates].sort(), [...this.rustPackages].sort()]);
     }
 
     #loadManifests() {
+        // the files read here whose names do not say they are manifests (the base a tsconfig extends)
+        this.manifestReads = new Set();
         // JS/TS workspace packages: package name -> directory
         this.packages = new Map();
         const pkgJsons = [...this.files].length ? this.#findManifests('package.json') : [];
         for (const rel of pkgJsons) {
-            const j = readJson(path.join(this.root, rel));
+            const j = readJson(this.root, rel);
             if (j?.name) this.packages.set(j.name, { dir: path.posix.dirname(rel), json: j });
         }
         // tsconfig paths and baseUrl, per project: a file resolves through the nearest tsconfig.json
@@ -69,31 +96,93 @@ export class ModuleResolver {
             const scope = this.#tsScope(rel);
             if (scope) this.tsScopes.set(dir, scope);
         }
+        // package.json "imports" (subpath imports, `#/*` → `./src/*`): aliases of that package's files
+        for (const [, { dir, json }] of this.packages) {
+            const imp = json.imports;
+            if (!imp || typeof imp !== 'object') continue;
+            const at = (p) => path.posix.normalize(dir === '.' ? p : `${dir}/${p}`);
+            const target = (v) => typeof v === 'string' ? v : (v && typeof v === 'object' ? (v.types ?? v.import ?? v.default ?? v.node ?? null) : null);
+            const paths = Object.entries(imp).map(([pat, v]) => [pat, target(v)]).filter(([pat, t]) => typeof t === 'string' && t.startsWith('.') && pat.startsWith('#'))
+                .map(([pat, t]) => ({ pat, targets: [at(t)] }));
+            if (!paths.length) continue;
+            const scope = this.tsScopes.get(dir);
+            this.tsScopes.set(dir, scope ? { ...scope, paths: [...scope.paths, ...paths] } : { paths, baseUrl: null });
+        }
+        // SvelteKit: `$lib` (and `kit.alias`) map into the project; they live in a generated
+        // .svelte-kit/tsconfig.json that a repository does not carry, so read svelte.config itself
+        for (const rel of [...this.#findManifests('svelte.config.js'), ...this.#findManifests('svelte.config.ts')]) {
+            const dir = path.posix.dirname(rel), at = (p) => path.posix.normalize(dir === '.' ? p : `${dir}/${p}`);
+            const text = readRepoFile(this.root, rel) ?? '';
+            const lib = /\bfiles\s*:\s*\{[^}]*\blib\s*:\s*['"]([^'"]+)['"]/.exec(text)?.[1] ?? 'src/lib';
+            const aliases = [['$lib', lib]];
+            const block = /\balias\s*:\s*\{([^}]*)\}/.exec(text)?.[1] ?? '';
+            for (const m of block.matchAll(/['"]?([$@#~\w/-]+?)(?:\/\*)?['"]?\s*:\s*['"]([^'"]+?)(?:\/\*)?['"]/g)) aliases.push([m[1], m[2]]);
+            const paths = aliases.flatMap(([a, t]) => [{ pat: a, targets: [at(t)] }, { pat: `${a}/*`, targets: [`${at(t)}/*`] }]);
+            const scope = this.tsScopes.get(dir);
+            this.tsScopes.set(dir, scope ? { ...scope, paths: [...scope.paths, ...paths] } : { paths, baseUrl: null });
+        }
         // Go module path
         this.goModules = [];
         for (const rel of this.#findManifests('go.mod')) {
             try {
-                const m = /^module\s+(\S+)/m.exec(fs.readFileSync(path.join(this.root, rel), 'utf8'));
+                const m = /^module\s+(\S+)/m.exec(readRepoFile(this.root, rel) ?? '');
                 if (m) this.goModules.push({ module: m[1], dir: path.posix.dirname(rel) });
             } catch { /* unreadable */ }
         }
         this.goModules.sort((a, b) => b.module.length - a.module.length);
+        // Rust crates of the repository (a workspace's members, or one package): the name other
+        // crates, tests and examples use for each library (`serde_json::Value`, `tokio::sync`)
+        this.rustCrates = new Map();
+        this.rustPackages = [];
+        for (const rel of this.#findManifests('Cargo.toml')) {
+            const text = readRepoFile(this.root, rel);
+            if (text == null) continue;
+            const dir = path.posix.dirname(rel), at = (p) => (dir === '.' ? p : `${dir}/${p}`);
+            if (/^\[package\]\s*$/m.test(text)) this.rustPackages.push(dir);
+            const table = (name) => { const m = new RegExp(`^\\[${name}\\]\\s*$([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, 'm').exec(text); return m?.[1] ?? ''; };
+            const key = (body, k) => new RegExp(`^\\s*${k}\\s*=\\s*"([^"]+)"`, 'm').exec(body)?.[1];
+            const pkg = key(table('package'), 'name'), lib = table('lib');
+            const libFile = path.posix.normalize(at(key(lib, 'path') ?? 'src/lib.rs'));
+            if (!pkg || !this.files.has(libFile)) continue;
+            this.rustCrates.set((key(lib, 'name') ?? pkg).replace(/-/g, '_'), libFile);
+        }
+    }
+
+    /**
+     * Resolve one import (`imp.source`, `imp.imported`). In Rust, `use a::b::c` resolves to the
+     * module `c` when c is a module (a file `c.rs` or `c/mod.rs`), not to the module that declares it.
+     */
+    resolveImport(lang, fromFile, imp) {
+        if (lang === 'rust' && imp.imported && !['self', '*', 'super', 'crate'].includes(imp.imported) && /^[a-z_][a-z0-9_]*$/.test(imp.imported)) {
+            const sub = this.resolve(lang, fromFile, imp.source ? `${imp.source}::${imp.imported}` : imp.imported);
+            if (sub?.file && new RegExp(`(^|/)${imp.imported}(\\.rs|/mod\\.rs)$`).test(sub.file)) return sub;
+        }
+        return this.resolve(lang, fromFile, imp.source);
     }
 
     /** compilerOptions of a tsconfig file, following relative `extends` (a child's paths replace its parent's). */
-    #tsOptions(rel, depth = 0) {
-        const j = readJson(path.join(this.root, rel));
-        if (!j || depth > 5) return null;
+    // `seen` holds each config of this chain once per depth (the depth limit cuts its own parents
+    // differently): a config that extends itself, or names the same parent many times over several
+    // levels, is read a few times, not exponentially often
+    #tsOptions(rel, depth = 0, seen = new Map()) {
+        if (depth > 5) return null;
+        const key = `${depth}\0${rel}`;
+        if (seen.has(key)) return seen.get(key);
+        seen.set(key, null);
+        this.manifestReads.add(rel);
+        const j = readJson(this.root, rel);
+        if (!j) return null;
         const dir = path.posix.dirname(rel);
         let out = { paths: null, pathsDir: null, baseUrl: null };
-        for (const ext of [j.extends ?? []].flat()) {
+        for (const ext of [j.extends ?? []].flat().slice(0, 16)) {
             if (typeof ext !== 'string' || !ext.startsWith('.')) continue;
-            const parent = this.#tsOptions(path.posix.normalize(path.posix.join(dir, ext.endsWith('.json') ? ext : ext + '.json')), depth + 1);
+            const parent = this.#tsOptions(path.posix.normalize(path.posix.join(dir, ext.endsWith('.json') ? ext : ext + '.json')), depth + 1, seen);
             if (parent) out = { paths: parent.paths ?? out.paths, pathsDir: parent.paths ? parent.pathsDir : out.pathsDir, baseUrl: parent.baseUrl ?? out.baseUrl };
         }
         const co = j.compilerOptions ?? {};
         if (co.baseUrl != null) out.baseUrl = path.posix.normalize(path.posix.join(dir, co.baseUrl));
         if (co.paths) { out.paths = co.paths; out.pathsDir = dir; }
+        seen.set(key, out);
         return out;
     }
 
@@ -110,7 +199,10 @@ export class ModuleResolver {
         if (!o || (!o.paths && !o.baseUrl)) return null;
         // targets are relative to baseUrl, or to the config that declares them when there is none
         const base = o.baseUrl ?? o.pathsDir;
-        const paths = Object.entries(o.paths ?? {}).map(([pat, targets]) => ({ pat, targets: [targets].flat().map(t => path.posix.normalize(path.posix.join(base, t))) }));
+        // bounded: every unresolved import is tried against every pattern and target, so a config of
+        // thousands of them would multiply the cost of each import (real ones hold a few dozen)
+        const paths = Object.entries(o.paths && typeof o.paths === 'object' ? o.paths : {}).slice(0, 256)
+            .map(([pat, targets]) => ({ pat, targets: [targets].flat().filter(t => typeof t === 'string').slice(0, 8).map(t => path.posix.normalize(path.posix.join(base, t))) }));
         return { paths, baseUrl: o.baseUrl };
     }
 
@@ -144,7 +236,7 @@ export class ModuleResolver {
                 cur = path.posix.dirname(cur);
             }
         }
-        return out;
+        return out.sort(); // the same order whatever order the files were added in
     }
 
     #suffixIndex() {
@@ -177,7 +269,7 @@ export class ModuleResolver {
         if (!source) return null;
         const fromDir = path.posix.dirname(fromFile);
         switch (lang) {
-            case 'javascript': case 'typescript': case 'tsx': return this.#resolveEcma(fromDir, source);
+            case 'javascript': case 'typescript': case 'tsx': case 'vue': case 'svelte': return this.#resolveEcma(fromDir, source);
             case 'python': return this.#resolvePython(fromDir, source);
             case 'go': return this.#resolveGo(source);
             case 'c': case 'cpp': return this.#resolveInclude(fromDir, source);
@@ -246,7 +338,10 @@ export class ModuleResolver {
         const rel = mod.replace(/\./g, '/');
         const idx = this.#suffixIndex();
         const cands = [...(idx.get(rel + '.py') ?? []), ...(idx.get(rel + '/__init__.py') ?? [])]
-            .filter(f => f === rel + '.py' || f === rel + '/__init__.py' || f.endsWith('/' + rel + '.py') || f.endsWith('/' + rel + '/__init__.py'));
+            .filter(f => f === rel + '.py' || f === rel + '/__init__.py' || f.endsWith('/' + rel + '.py') || f.endsWith('/' + rel + '/__init__.py'))
+            // an absolute import starts at an import root: `import json` is not `flask/json/`, since
+            // `flask/` is a package (it has an __init__.py) and only reaches it as `flask.json`
+            .filter(f => { const root = f.slice(0, f.length - (f.endsWith('/__init__.py') ? rel.length + 12 : rel.length + 3)).replace(/\/$/, ''); return !root || !this.files.has(root + '/__init__.py'); });
         if (cands.length) {
             cands.sort((a, b) => a.length - b.length);
             const f = cands[0];
@@ -304,14 +399,31 @@ export class ModuleResolver {
         if (segs[0] === 'crate') { baseDir = crateRoot; segs.shift(); }
         else if (segs[0] === 'self') { baseDir = this.#rustModDir(fromFile); segs.shift(); }
         else if (segs[0] === 'super') { baseDir = path.posix.dirname(this.#rustModDir(fromFile)); segs.shift(); while (segs[0] === 'super') { baseDir = path.posix.dirname(baseDir); segs.shift(); } }
+        else if (this.rustCrates?.has(segs[0])) {
+            // another crate of the repository, by name; its root module is its lib.rs
+            const lib = this.rustCrates.get(segs.shift());
+            if (!segs.length) return { file: lib };
+            baseDir = path.posix.dirname(lib);
+        }
+        // a child module of this one (2018 paths: `mod runtime; pub use runtime::Runtime;`)
+        else if (['.rs', '/mod.rs'].some(e => this.files.has(path.posix.join(this.#rustModDir(fromFile), segs[0]) + e))) baseDir = this.#rustModDir(fromFile);
         else return null; // external crate
         for (let n = segs.length; n > 0; n--) {
             const p = path.posix.join(baseDir, ...segs.slice(0, n));
             if (this.files.has(p + '.rs')) return { file: p + '.rs' };
             if (this.files.has(p + '/mod.rs')) return { file: p + '/mod.rs' };
         }
+        // the module itself: `dir/mod.rs`, or `dir.rs` next to its directory (2018 layout)
+        if (this.files.has(baseDir + '.rs') && !['lib.rs', 'main.rs', 'mod.rs'].some(f => this.files.has(path.posix.join(baseDir, f)))) return { file: baseDir + '.rs' };
         const lib = ['lib.rs', 'main.rs', 'mod.rs'].map(f => path.posix.join(baseDir, f)).find(f => this.files.has(f));
         return lib ? { file: lib } : null;
+    }
+
+    /** The directory of the Cargo package a file belongs to (its nearest `Cargo.toml` with a `[package]`), or null. */
+    rustPackageOf(file) {
+        let best = null;
+        for (const d of this.rustPackages ?? []) if ((d === '.' || file.startsWith(d + '/')) && (best == null || d.length > best.length)) best = d;
+        return best;
     }
 
     #rustCrateRoot(fromFile) {
