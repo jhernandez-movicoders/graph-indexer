@@ -39,6 +39,10 @@ All notable changes to graph-indexer are documented here. Dates are in YYYY-MM-D
     carries (`Router`, `TIMEOUT`), the length of the context, who answered and its own time; never
     the prompt. It counts what leaving such words out costs.
   - `init --hooks` does not add it; the README shows the entry for `.claude/settings.json`.
+- **`GRAPH_INDEXER_HOOK_DEADLINE_MS`** sets every hook's deadline, in milliseconds, for a machine
+  too slow for the default (3 s, 4 s after a tool); keep it under the hook's `timeout` in the host's
+  settings. A call past its deadline says nothing, so the tests that check what a hook says set a
+  long one, and only the deadline's own tests keep the default.
 
 ### Fixed
 
@@ -49,7 +53,11 @@ All notable changes to graph-indexer are documented here. Dates are in YYYY-MM-D
   while the child goes on: detached, it finishes its update in the background and its late answer
   is dropped. Stopping it would leave the whole repository to resolve again at the next open, a
   pass that on a large repository the next deadline would stop too, so without a resident the
-  index would never catch up. Until it is done, other hooks start no second update.
+  index would never catch up. Until it is done, other hooks start no second update: they wait for
+  it, within their own deadline, and answer from the index it brought up to date. The child takes
+  its mark (`.graph-indexer/hook-child.pid`) down when it exits, and a mark is trusted only while
+  its pid still runs the hook's child (checked on Linux and macOS) and for 2 minutes at most, so a
+  pid the system reused does not keep the hooks quiet.
 - **On Windows, a hook without a resident answered nothing.** Its detached child has no console,
   and Windows made one for each git call it ran: on windows-latest, 8 calls took 2 s instead of
   0.4 s, the first hook met its deadline, and the hooks after it found that child still finishing.
