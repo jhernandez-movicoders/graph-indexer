@@ -55,12 +55,18 @@ export class McpServer {
      * first tool call. Opening holds the event loop (0.5–3 s on a large index, up to SQLite's busy
      * timeout while another process writes it), and a client that hears nothing for a few seconds
      * restarts the server and then gives up on it.
+     *
+     * `repos` ([{ name, root }]) serves a folder of projects instead (a workspace, a task's clones):
+     * every tool takes `repo`, the checkout's name under the folder, and `open(root)` opens that
+     * checkout's own index the first time it is asked about.
      */
-    constructor({ intel = null, open = null, openAfterMs = 300, name = 'graph-indexer', version = '0.0.0', log = () => {}, ready = Promise.resolve(), readOnly = false }) {
+    constructor({ intel = null, open = null, openAfterMs = 300, repos = null, name = 'graph-indexer', version = '0.0.0', log = () => {}, ready = Promise.resolve(), readOnly = false }) {
         this.intel = intel;
         this.open = open;
         this.openAfterMs = openAfterMs;
-        this.opening = null;
+        this.repos = repos;
+        this.intels = new Map();       // root → index, with `repos`
+        this.openings = new Map();     // root ('' without `repos`) → opening in progress
         this.openTimer = null;
         this.readOnly = !!readOnly;    // no tool writes: `rename_symbol` lists its edits
         this.info = { name, version };
@@ -89,23 +95,56 @@ export class McpServer {
     }
 
     #openWhenQuiet() {
-        if (this.intel || this.opening || !this.open) return;
+        // a folder of projects opens only the checkouts it is asked about
+        if (this.intel || this.repos || this.openings.size || !this.open) return;
         clearTimeout(this.openTimer);
         this.openTimer = setTimeout(() => this.#index().catch(() => { /* logged; the next call tries again */ }), this.openAfterMs);
     }
 
-    /** The open index, opening it now if it is not yet. A failed opening is tried again by the next call. */
-    #index() {
-        if (this.intel) return Promise.resolve(this.intel);
-        clearTimeout(this.openTimer);
-        this.opening ??= Promise.resolve().then(() => this.open()).then(
-            (intel) => { this.intel = intel; this.ready = intel.ready ?? Promise.resolve(); this.opening = null; return intel; },
-            (err) => {
-                this.opening = null;
-                this.log(`cannot open the index: ${err.message}`);
-                throw new Error(`cannot open the index (${err.message}); the next call tries again`);
-            });
-        return this.opening;
+    /** The open index (of `root`, with `repos`), opening it now if it is not yet. A failed opening is tried again by the next call. */
+    #index(root = null) {
+        const have = root ? this.intels.get(root) : this.intel;
+        if (have) return Promise.resolve(have);
+        if (!root) clearTimeout(this.openTimer);
+        const key = root ?? '';
+        let opening = this.openings.get(key);
+        if (!opening) {
+            opening = Promise.resolve().then(() => this.open(root)).then(
+                (intel) => {
+                    this.openings.delete(key);
+                    if (root) this.intels.set(root, intel);
+                    else { this.intel = intel; this.ready = intel.ready ?? Promise.resolve(); }
+                    return intel;
+                },
+                (err) => {
+                    this.openings.delete(key);
+                    this.log(`cannot open the index${root ? ` of ${root}` : ''}: ${err.message}`);
+                    throw new Error(`cannot open the index (${err.message}); the next call tries again`);
+                });
+            this.openings.set(key, opening);
+        }
+        return opening;
+    }
+
+    /** Every index this server opened. */
+    indexes() { return [this.intel, ...this.intels.values()].filter(Boolean); }
+
+    #instructions() {
+        let text = this.readOnly ? READ_ONLY_INSTRUCTIONS(SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS;
+        if (!this.repos) return text;
+        text = text.replace(/^A live structural index of this repository/, 'A live structural index of each checkout in this folder of projects');
+        const head = `Every tool takes \`repo\`: the checkout to ask, by its folder here (${this.repos.length}): `;
+        let names = this.repos.map(r => r.name).join(', ');
+        const room = 2048 - text.length - head.length - 3;
+        if (names.length > room) names = names.slice(0, Math.max(0, names.lastIndexOf(', ', room - 5))) + ', …';
+        return `${head}${names}.\n${text}`.slice(0, 2048);
+    }
+
+    /** The tool as listed in a folder of projects: `repo` names the checkout it asks. */
+    #withRepo(t) {
+        if (!this.repos) return t;
+        const repo = { type: 'string', enum: this.repos.map(r => r.name), description: 'The checkout to ask: its folder here.' };
+        return { ...t, inputSchema: { ...t.inputSchema, properties: { repo, ...t.inputSchema.properties }, required: ['repo', ...(t.inputSchema.required ?? [])] } };
     }
 
     #send(obj) { this.out.write(JSON.stringify(obj) + '\n'); }
@@ -146,7 +185,7 @@ export class McpServer {
                         protocolVersion: version,
                         capabilities: { tools: { listChanged: false } },
                         serverInfo: { ...this.info, title: 'graph-indexer — code graph & search' },
-                        instructions: this.readOnly ? READ_ONLY_INSTRUCTIONS(SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
+                        instructions: this.#instructions(),
                     });
                     return;
                 }
@@ -154,7 +193,7 @@ export class McpServer {
                     done({
                         supportedVersions: SUPPORTED_VERSIONS,
                         capabilities: { tools: { listChanged: false } },
-                        instructions: this.readOnly ? READ_ONLY_INSTRUCTIONS(SERVER_INSTRUCTIONS) : SERVER_INSTRUCTIONS,
+                        instructions: this.#instructions(),
                         ttlMs: 3_600_000,
                         cacheScope: 'private',
                         _meta: { 'io.modelcontextprotocol/serverInfo': this.info },
@@ -164,7 +203,7 @@ export class McpServer {
                     done({});
                     return;
                 case 'tools/list': {
-                    const res = { tools: TOOLS.map(t => (this.readOnly ? readOnlyTool(t) : t)).map(({ name, title, description, inputSchema, annotations, _meta }) => ({ name, title, description, inputSchema, annotations, ...(_meta ? { _meta } : {}) })) };
+                    const res = { tools: TOOLS.map(t => this.#withRepo(this.readOnly ? readOnlyTool(t) : t)).map(({ name, title, description, inputSchema, annotations, _meta }) => ({ name, title, description, inputSchema, annotations, ...(_meta ? { _meta } : {}) })) };
                     if (this.#requestVersion(params) === '2026-07-28') Object.assign(res, { ttlMs: 3_600_000, cacheScope: 'private' });
                     done(res);
                     return;
@@ -173,16 +212,22 @@ export class McpServer {
                     const name = params?.name;
                     const tool = TOOLS.find(t => t.name === name) ?? LEGACY_TOOLS.find(t => t.name === name);
                     if (!tool) { this.#error(id, -32602, `Unknown tool: ${name}`); return; }
-                    const args = boundArgs(tool.inputSchema, params?.arguments);
+                    const { repo: repoName, ...args } = boundArgs(this.#withRepo(tool).inputSchema, params?.arguments);
                     const missing = (tool.inputSchema.required ?? []).filter(k => args[k] === undefined || args[k] === null || args[k] === '');
                     if (missing.length) {
                         done({ content: [{ type: 'text', text: `Missing required argument(s): ${missing.join(', ')}.` }], isError: true });
                         return;
                     }
+                    const repo = this.repos?.find(r => r.name === repoName);
+                    if (this.repos && !repo) {
+                        const names = this.repos.map(r => r.name).join(', ');
+                        done({ content: [{ type: 'text', text: safeText(`${repoName ? `No checkout named "${repoName}" here.` : 'Missing required argument(s): repo.'} The checkouts in this folder: ${names}.`) }], isError: true });
+                        return;
+                    }
                     this.inflight++;
                     try {
-                        const intel = await this.#index();
-                        let note = await this.#awaitReady();
+                        const intel = await this.#index(repo?.root ?? null);
+                        let note = await this.#awaitReady(intel);
                         try { await intel.ensureFresh(); } catch (e) {
                             // another process (a session in the same checkout) holds the index for its own
                             // update of the same tree: a read answers from the index as it is; an edit waits
@@ -212,12 +257,13 @@ export class McpServer {
     }
 
     /** Wait for the initial index; on very large repos answer from the partial index after a while. */
-    async #awaitReady() {
+    async #awaitReady(intel) {
         let done = false;
+        const ready = intel === this.intel ? this.ready : (intel.ready ?? Promise.resolve());
         const t = new Promise(r => setTimeout(() => r('timeout'), 45_000));
-        const res = await Promise.race([this.ready.then(() => { done = true; return 'ready'; }), t]);
+        const res = await Promise.race([ready.then(() => { done = true; return 'ready'; }), t]);
         if (res === 'timeout' && !done) {
-            const p = this.intel.progress;
+            const p = intel.progress;
             return `note: the initial index is still being built${p ? ` (${p.done}/${p.total} files)` : ''}; results may be incomplete.`;
         }
         return null;

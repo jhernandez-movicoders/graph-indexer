@@ -8,6 +8,13 @@ All notable changes to graph-indexer are documented here. Dates are in YYYY-MM-D
 
 ### Added
 
+- **`serve --workspace`, for a folder of projects.** Started in a folder that is not a checkout but
+  holds some (a workspace of links to repositories, a task's clones), the server lists the checkouts
+  within three levels, links included, and every tool takes `repo`, the checkout's folder there.
+  Each checkout keeps its own index, the one its own sessions use, opened the first time a tool asks
+  about it. The folder answers `ping` on its own socket, so a hook can tell that graph-indexer serves
+  it. Without the flag, nothing changes. In local use, sessions opened in such folders were the
+  most frequent reason the server did not connect: the launcher had nothing to serve and exited.
 - **`hook prompt`, for Claude Code's `UserPromptSubmit` (opt-in).** Before the agent's first turn,
   it adds the answers graph-indexer's own tools give for the code a request names, so a "who calls
   X" question starts from them instead of a search (#7).

@@ -49,10 +49,10 @@ const log = (m) => process.stderr.write(`[graph-indexer] ${m}\n`);
 // global options are consumed before any command joins the remaining words into a query
 const repoArg = opt('--repo') ?? process.env.GRAPH_INDEXER_REPO ?? process.env.MCP_PROJECT_ROOT ?? null;
 
-async function openIntel({ watch = false, background = false, quiet = false } = {}) {
+async function openIntel({ watch = false, background = false, quiet = false, root = null } = {}) {
     const { CodeIntel } = await import('../src/query/intel.mjs');
     const { findRepoRoot } = await import('../src/util/paths.mjs');
-    const root = repoArg ? path.resolve(repoArg) : findRepoRoot(process.cwd());
+    root ??= repoArg ? path.resolve(repoArg) : findRepoRoot(process.cwd());
     const intel = new CodeIntel({ root, log, watch });
     let last = 0;
     const onProgress = quiet ? null : (d, n) => {
@@ -129,8 +129,9 @@ const HELP = `graph-indexer ${pkg.version} — live code graph & search for AI c
 
 Usage:
   graph-indexer init [--repo DIR] [--agents claude,cursor,vscode,gemini,codex,opencode,junie,zed,devin] [--all] [--hooks] [--local] [--dry-run] [--no-instructions] [--no-helper] [--no-demo]
-  graph-indexer serve [--repo DIR] [--read-only]
-                                                   start the MCP server on stdio (--read-only: no tool writes)
+  graph-indexer serve [--repo DIR] [--read-only] [--workspace]
+                                                   start the MCP server on stdio (--read-only: no tool writes;
+                                                   --workspace: in a folder of projects, serve its checkouts)
   graph-indexer index [--repo DIR]          build or update the index
   graph-indexer status [--repo DIR]
   graph-indexer explore <task in words> [--or QUERY]… [--symbols a,b] [--path P] [--max-tokens N]
@@ -168,25 +169,36 @@ async function main() {
         case 'serve': {
             // --read-only: no tool writes (`rename_symbol` lists its edits, as it does without `apply`)
             const readOnly = flag('--read-only') || /^(1|true|yes)$/i.test(process.env.GRAPH_INDEXER_READ_ONLY ?? '');
+            // --workspace: started in a folder of projects (no checkout of its own), serve the checkouts in it
+            const workspace = flag('--workspace');
             const { McpServer, isBusy } = await import('../src/mcp/server.mjs');
+            const { findRepoRoot, findCheckouts } = await import('../src/util/paths.mjs');
+            let repos = null;
+            if (workspace && !repoArg && !fs.existsSync(path.join(findRepoRoot(process.cwd()), '.git'))) {
+                repos = findCheckouts(process.cwd());
+                if (!repos.length) { log('no git checkout in this folder, nor within 3 levels of it: nothing to serve'); return; }
+                // answers `ping` for this folder, so a hook can tell that graph-indexer serves it
+                const { startResident } = await import('../src/cli/resident.mjs');
+                startResident({ root: process.cwd(), version: pkg.version, log, handle: async () => null }).catch((e) => log(`resident: ${e.message}`));
+            }
             // the handshake is answered before the index opens: see McpServer
-            const open = async () => {
+            const open = async (root = null) => {
                 // servers started together in one checkout (several sessions) open its index at the same
                 // moment, and SQLite refuses some at once instead of waiting: tried again after a moment
                 let intel;
                 for (let attempt = 1; !intel; attempt++) {
-                    try { intel = await openIntel({ watch: true, background: true, quiet: true }); } catch (e) {
+                    try { intel = await openIntel({ watch: true, background: true, quiet: true, root }); } catch (e) {
                         if (!isBusy(e) || attempt >= 4) throw e;
                         await new Promise((r) => setTimeout(r, 150 * attempt + Math.random() * 250));
                     }
                 }
-                intel.ready.then((r) => r && log(`index ready: ${r.total} files (${r.added} added, ${r.changed} changed, ${r.removed} removed) in ${r.ms} ms`)).catch((e) => log(`indexing failed: ${e.stack || e.message}`));
+                intel.ready.then((r) => r && log(`index ready${root ? ` for ${root}` : ''}: ${r.total} files (${r.added} added, ${r.changed} changed, ${r.removed} removed) in ${r.ms} ms`)).catch((e) => log(`indexing failed: ${e.stack || e.message}`));
                 // a read-only server answers CLI queries over its socket read-only too: it never writes for a client that asks it to
                 serveResident(intel, { readOnly }).catch((e) => log(`resident: ${e.message}`));
                 return intel;
             };
-            const server = new McpServer({ open, version: pkg.version, log, readOnly });
-            const stop = () => { server.intel?.close(); process.exit(0); };
+            const server = new McpServer({ open, repos, version: pkg.version, log, readOnly });
+            const stop = () => { for (const intel of server.indexes()) intel.close(); process.exit(0); };
             server.onClose = stop;
             server.listen();
             for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, stop);
