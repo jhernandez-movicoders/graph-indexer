@@ -59,7 +59,8 @@ async function openIntel({ watch = false, background = false, quiet = false } = 
         const now = Date.now();
         if (now - last > 1000 || d === n) { last = now; process.stderr.write(`\r[graph-indexer] indexing ${d}/${n} files`); if (d === n) process.stderr.write('\n'); }
     };
-    await intel.open({ onProgress, background });
+    // a failed opening (the index locked by another process) does not leave the database open
+    try { await intel.open({ onProgress, background }); } catch (e) { try { intel.close(); } catch { /* not open */ } throw e; }
     return intel;
 }
 
@@ -167,15 +168,28 @@ async function main() {
         case 'serve': {
             // --read-only: no tool writes (`rename_symbol` lists its edits, as it does without `apply`)
             const readOnly = flag('--read-only') || /^(1|true|yes)$/i.test(process.env.GRAPH_INDEXER_READ_ONLY ?? '');
-            const intel = await openIntel({ watch: true, background: true, quiet: true });
-            const { McpServer } = await import('../src/mcp/server.mjs');
-            const server = new McpServer({ intel, version: pkg.version, log, ready: intel.ready, readOnly });
-            intel.ready.then((r) => r && log(`index ready: ${r.total} files (${r.added} added, ${r.changed} changed, ${r.removed} removed) in ${r.ms} ms`)).catch((e) => log(`indexing failed: ${e.stack || e.message}`));
-            server.onClose = () => { intel.close(); process.exit(0); };
+            const { McpServer, isBusy } = await import('../src/mcp/server.mjs');
+            // the handshake is answered before the index opens: see McpServer
+            const open = async () => {
+                // servers started together in one checkout (several sessions) open its index at the same
+                // moment, and SQLite refuses some at once instead of waiting: tried again after a moment
+                let intel;
+                for (let attempt = 1; !intel; attempt++) {
+                    try { intel = await openIntel({ watch: true, background: true, quiet: true }); } catch (e) {
+                        if (!isBusy(e) || attempt >= 4) throw e;
+                        await new Promise((r) => setTimeout(r, 150 * attempt + Math.random() * 250));
+                    }
+                }
+                intel.ready.then((r) => r && log(`index ready: ${r.total} files (${r.added} added, ${r.changed} changed, ${r.removed} removed) in ${r.ms} ms`)).catch((e) => log(`indexing failed: ${e.stack || e.message}`));
+                // a read-only server answers CLI queries over its socket read-only too: it never writes for a client that asks it to
+                serveResident(intel, { readOnly }).catch((e) => log(`resident: ${e.message}`));
+                return intel;
+            };
+            const server = new McpServer({ open, version: pkg.version, log, readOnly });
+            const stop = () => { server.intel?.close(); process.exit(0); };
+            server.onClose = stop;
             server.listen();
-            for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { intel.close(); process.exit(0); });
-            // a read-only server answers CLI queries over its socket read-only too: it never writes for a client that asks it to
-            serveResident(intel, { readOnly }).catch((e) => log(`resident: ${e.message}`));
+            for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, stop);
             return;
         }
         case 'daemon': {

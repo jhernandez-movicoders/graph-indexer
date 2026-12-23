@@ -46,6 +46,17 @@ All notable changes to graph-indexer are documented here. Dates are in YYYY-MM-D
 
 ### Fixed
 
+- **The MCP server could fail to connect when the index was large, busy or opened by several
+  sessions at once.** `serve` opened the index (synchronous work that also waits on SQLite's lock)
+  before it read its first message. On a 106 MB index the handshake took 1.4 s, and 7–13 s with
+  eight servers starting together, past the few seconds Claude Code waits before it restarts a
+  server. While another process wrote the index, opening it failed after SQLite's 5 s busy timeout
+  and the server exited: the session reported `CONNECTION_CLOSED`. The server now answers the
+  handshake first (0.1–0.3 s in the same runs) and opens the index once the client goes quiet, or at
+  the first tool call. An opening refused because the index is busy is tried again after a moment,
+  then reported by the call and tried again by the next one, without the server exiting. A read
+  whose update meets another process writing the index answers from the index as it was, with a
+  note.
 - **A hook could run past its deadline.** Without a resident, it opened and synced the index on its
   own thread, synchronous work that also waits on SQLite's lock while another process writes, so
   the timer meant to give up (3 s, 4 s after a tool) could not fire and Claude Code cancelled the

@@ -41,13 +41,27 @@ export function boundArgs(schema, raw) {
     return args;
 }
 
-export const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+/** SQLite's busy or locked: another process is writing the index. */
+export const isBusy = (e) => e?.errcode === 5 || e?.errcode === 6 || /database is (locked|busy)|SQLITE_BUSY/i.test(String(e?.message ?? ''));
+
+export const SUPPORTED_VERSIONS =['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const LATEST_HANDSHAKE = '2025-11-25';
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
 
 export class McpServer {
-    constructor({ intel, name = 'graph-indexer', version = '0.0.0', log = () => {}, ready = Promise.resolve(), readOnly = false }) {
+    /**
+     * `intel` is the open index, or null with `open()` to open it: then the server answers the
+     * handshake first and opens the index once the client goes quiet for `openAfterMs`, or at the
+     * first tool call. Opening holds the event loop (0.5–3 s on a large index, up to SQLite's busy
+     * timeout while another process writes it), and a client that hears nothing for a few seconds
+     * restarts the server and then gives up on it.
+     */
+    constructor({ intel = null, open = null, openAfterMs = 300, name = 'graph-indexer', version = '0.0.0', log = () => {}, ready = Promise.resolve(), readOnly = false }) {
         this.intel = intel;
+        this.open = open;
+        this.openAfterMs = openAfterMs;
+        this.opening = null;
+        this.openTimer = null;
         this.readOnly = !!readOnly;    // no tool writes: `rename_symbol` lists its edits
         this.info = { name, version };
         this.log = log;
@@ -61,7 +75,9 @@ export class McpServer {
     listen(input = process.stdin, output = process.stdout) {
         this.out = output;
         const rl = readline.createInterface({ input, crlfDelay: Infinity });
+        this.#openWhenQuiet();
         rl.on('line', (line) => {
+            this.#openWhenQuiet();
             const text = line.trim();
             if (!text) return;
             let msg;
@@ -70,6 +86,26 @@ export class McpServer {
         });
         rl.on('close', () => this.onClose?.());
         return this;
+    }
+
+    #openWhenQuiet() {
+        if (this.intel || this.opening || !this.open) return;
+        clearTimeout(this.openTimer);
+        this.openTimer = setTimeout(() => this.#index().catch(() => { /* logged; the next call tries again */ }), this.openAfterMs);
+    }
+
+    /** The open index, opening it now if it is not yet. A failed opening is tried again by the next call. */
+    #index() {
+        if (this.intel) return Promise.resolve(this.intel);
+        clearTimeout(this.openTimer);
+        this.opening ??= Promise.resolve().then(() => this.open()).then(
+            (intel) => { this.intel = intel; this.ready = intel.ready ?? Promise.resolve(); this.opening = null; return intel; },
+            (err) => {
+                this.opening = null;
+                this.log(`cannot open the index: ${err.message}`);
+                throw new Error(`cannot open the index (${err.message}); the next call tries again`);
+            });
+        return this.opening;
     }
 
     #send(obj) { this.out.write(JSON.stringify(obj) + '\n'); }
@@ -145,9 +181,15 @@ export class McpServer {
                     }
                     this.inflight++;
                     try {
-                        const note = await this.#awaitReady();
-                        await this.intel.ensureFresh();
-                        const text = await callTool(this.intel, name, args, { readOnly: this.readOnly });
+                        const intel = await this.#index();
+                        let note = await this.#awaitReady();
+                        try { await intel.ensureFresh(); } catch (e) {
+                            // another process (a session in the same checkout) holds the index for its own
+                            // update of the same tree: a read answers from the index as it is; an edit waits
+                            if (!isBusy(e) || !tool.annotations?.readOnlyHint) throw e;
+                            note = 'note: another graph-indexer process is updating this index; answered from the index as it was.';
+                        }
+                        const text = await callTool(intel, name, args, { readOnly: this.readOnly });
                         done({ content: [{ type: 'text', text: safeText(note ? `${note}\n${text}` : text) }] });
                     } catch (err) {
                         this.log(`tool ${name} failed: ${err.stack || err.message}`);
